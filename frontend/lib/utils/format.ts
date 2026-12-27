@@ -30,15 +30,18 @@ export function fmtDelta(v: number | null | undefined, digits = 1): string {
   return `${v > 0 ? "+" : ""}${s}%`;
 }
 
+// A calendar day with no time of day: "2026-09-30", or the same day stored as midnight UTC.
+const DAY_ONLY = /^\d{4}-\d{2}-\d{2}(T00:00:00(\.0+)?(Z|\+00:?00)?)?$/;
+
+/** Day-only dates print exactly as filed; real times print in the reader's time zone unless `utc` is set. */
 export function fmtDate(iso: string | null | undefined, opts?: { utc?: boolean }): string {
   if (!iso) return "—";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "—";
-  // utc: format a bare DATE (e.g. a 13F period_of_report) without the local-timezone
-  // day-shift that drags a midnight-UTC date back a day in US zones.
   return d.toLocaleDateString("en-US", {
     year: "numeric", month: "short", day: "numeric",
-    timeZone: opts?.utc ? "UTC" : undefined,
+    // Without this, a day-only date falls back to the day before in US time zones.
+    timeZone: opts?.utc || DAY_ONLY.test(iso) ? "UTC" : undefined,
   });
 }
 
