@@ -24,9 +24,10 @@ logger = logging.getLogger(__name__)
 # backend must never trust it blindly: rows are validated (a real zero-padded CIK,
 # sane ticker/name lengths) and the number of *dynamic* companies merged into a
 # run is capped, oldest-first, so a burst of junk inserts can inflate neither the
-# ingest work nor the warehouse. Raise WATCHLIST_DYNAMIC_MAX deliberately as the
-# real watchlist grows.
-WATCHLIST_DYNAMIC_MAX = int(os.environ.get("WATCHLIST_DYNAMIC_MAX", "300"))
+# ingest work nor the warehouse. 75 keeps Supabase inside its free 5 GB a month: each
+# company costs roughly 20 MB of reads a month (measured 2026-12). Do not raise it
+# without measuring again.
+WATCHLIST_DYNAMIC_MAX = int(os.environ.get("WATCHLIST_DYNAMIC_MAX", "75"))
 _CIK_RE = re.compile(r"^\d{10}$")
 _TICKER_RE = re.compile(r"^[A-Z0-9.\-]{1,12}$")
 

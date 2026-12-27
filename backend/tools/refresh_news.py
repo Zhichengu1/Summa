@@ -18,7 +18,7 @@ import sys
 from dotenv import load_dotenv
 
 from watchlist import get_active_watchlist
-from ingest import market_news_ingest, news_ingest
+from ingest import discover_news, market_news_ingest, news_ingest
 
 load_dotenv()
 
@@ -54,6 +54,12 @@ def main() -> int:
         market_news_ingest.ingest_market_news_global()
     except Exception:
         logger.exception("market news failed")
+
+    # Stocks outside the watchlist: one request for the whole market.
+    try:
+        discover_news.ingest_discover_news_global()
+    except Exception:
+        logger.exception("discover news failed")
     return 0
 
 

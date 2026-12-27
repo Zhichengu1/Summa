@@ -2,6 +2,7 @@
 // (from the sidebar's nav config, so it can never drift from the real navigation),
 // then a definition of every data domain the warehouse tracks, ranked by how
 // directly it tends to move the share price.
+import { KIND_LABEL, SOURCES, type Source } from "../lib/domain/sources";
 import { Icon } from "../components/Icon";
 import { NAV_GROUPS } from "../lib/nav";
 import { viewPath } from "../lib/router";
@@ -145,6 +146,27 @@ export function GuidePage() {
               ))}
             </div>
           ))}
+        </div>
+      </div>
+
+      <div className="section" id="sources">
+        <div className="section-title">Where the data comes from</div>
+        <div className="section-help">Every section names its source and links to it. Anything Summa works out itself is labelled as calculated.</div>
+        <div className="log-scroll">
+          <table className="log src-table">
+            <thead><tr><th>Data</th><th>Source</th><th>Type</th><th>What to know</th></tr></thead>
+            <tbody>
+              {(Object.values(SOURCES) as Source[]).map((s) => (
+                <tr key={s.name}>
+                  <td className="strong">{s.covers}</td>
+                  <td><a className="src-link" style={{ whiteSpace: "normal" }} href={s.href({})} target="_blank" rel="noopener noreferrer">{s.name}</a></td>
+                  <td className={s.kind === "unverified" ? "src-warn" : undefined}>{KIND_LABEL[s.kind]}</td>
+                  <td>{s.note}</td>
+                </tr>
+              ))}
+              <tr><td className="strong">Sector and industry labels</td><td>SEC industry code, or Summa&apos;s own label for a few large companies</td><td>Mixed</td><td>Used for grouping only.</td></tr>
+            </tbody>
+          </table>
         </div>
       </div>
 

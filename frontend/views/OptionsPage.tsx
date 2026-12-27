@@ -16,6 +16,7 @@
 //
 // Data is CBOE's free delayed feed (~15 min), refreshed by the main pipeline.
 // This is a summary of what the chain is pricing, not advice.
+import { SourceNote } from "../components/SourceNote";
 import { useEffect, useMemo, useState } from "react";
 
 import { DataTable, type Column } from "../components/DataTable";
@@ -596,7 +597,7 @@ export function OptionsPage({ onCompany }: { onCompany?: (cik: string) => void }
   }
 
   const emptyNote = ideas.length === 0
-    ? "No options snapshots yet — apply the updated schema.sql in Supabase, then let the pipeline run (options are snapshotted per company on a 12-hour cadence)."
+    ? "Cboe, the exchange that supplied this data, now blocks automated access. The last snapshot was Nov 19, 2026, and is not shown because options prices go stale quickly."
     : "No companies match this filter.";
 
   return (
@@ -613,6 +614,7 @@ export function OptionsPage({ onCompany }: { onCompany?: (cik: string) => void }
           click a row for the full contract ladder
         </div>
       </div>
+      <SourceNote of={["options", "prices"]} calc="Bias, structure and best contract are calculated by Summa" asOf={tape.asOf} maxAgeDays={5} />
 
       <div className="toggle-row">
         {FILTERS.map((f) => (

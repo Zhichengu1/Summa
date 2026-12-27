@@ -4,10 +4,13 @@
 // in, ranked by position size. The inverse of the per-company "Institutional
 // Holdings" section. The cross-institution aggregation (rollup, consensus) lives in
 // lib/domain/managers.ts; this file owns the data fetch, columns, and rendering.
+import { secUrl } from "../lib/domain/events";
+import { SourceNote } from "../components/SourceNote";
 import { useEffect, useMemo, useState } from "react";
 
 import { DataTable, type Column } from "../components/DataTable";
 import { fetchManagerPortfolios } from "../lib/data/data";
+import { watchTickers } from "../lib/utils/tickers";
 import { fmtUSD, fmtNum, fmtPct, fmtDate } from "../lib/utils/format";
 import {
   rollup, buildConsensus, swingSize, sellSize, BUYS,
@@ -15,26 +18,13 @@ import {
 } from "../lib/domain/managers";
 import type { Company, ManagerPortfolio } from "../lib/types";
 
-// Build the 13f.info URL for a 13F so the holdings can be cross-checked on a
-// human-readable reference site. 13f.info routes purely by the dash-stripped
-// accession number — a bare accession 301-redirects to its canonical slug page
-// (e.g. .../000201238326001841-blackrock-inc-q1-2026), so the accession alone is
-// all we need.
-function info13fUrl(accession: string | null): string | undefined {
-  if (!accession) return undefined;
-  const accNoDash = accession.replace(/-/g, "");
-  if (!/^\d+$/.test(accNoDash)) return undefined;
-  return `https://13f.info/13f/${accNoDash}`;
-}
-
-// Clickable source-filing chip: the file name (accession) opens the 13F on 13f.info.
-function FilingLink({ accession, filedAt }: { accession: string | null; filedAt?: string | null }) {
-  const href = info13fUrl(accession);
-  if (!href || !accession) return <span className="muted">—</span>;
+// The 13F itself on sec.gov.
+function FilingLink({ cik, accession, filedAt }: { cik: string; accession: string | null; filedAt?: string | null }) {
+  const href = secUrl(cik, accession);
+  if (!href) return <span className="muted">—</span>;
   return (
-    <a className="mgr-file" href={href} target="_blank" rel="noopener noreferrer"
-       onClick={(e) => e.stopPropagation()} title="Cross-check this 13F on 13f.info">
-      {accession}{filedAt ? ` · filed ${fmtDate(filedAt)}` : ""} · 13f.info
+    <a className="src-link" href={href} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()}>
+      SEC 13F{filedAt ? `, filed ${fmtDate(filedAt)}` : ""}
     </a>
   );
 }
@@ -91,9 +81,15 @@ export function ManagersPage({
   const [minHolders, setMinHolders] = useState(2);                       // consensus threshold
   const [overlapMode, setOverlapMode] = useState<"all" | "emerging">("all"); // consensus lens
 
+  // Only watchlist stocks are read.
+  const tickerKey = useMemo(() => watchTickers(companies).join(), [companies]);
   useEffect(() => {
-    fetchManagerPortfolios().then((r) => { setRows(r); setLoading(false); });
-  }, []);
+    let live = true;
+    fetchManagerPortfolios(tickerKey ? tickerKey.split(",") : [])
+      .then((r) => { if (live) { setRows(r); setLoading(false); } })
+      .catch(() => { if (live) setLoading(false); });
+    return () => { live = false; };
+  }, [tickerKey]);
 
   // Ticker → CIK for the tracked watchlist, so a holding in a company we cover
   // deep-links to its page; everything else is shown but not navigable.
@@ -103,7 +99,7 @@ export function ManagersPage({
     return m;
   }, [companies]);
 
-  const managers = useMemo(() => rollup(rows), [rows]);
+  const managers = useMemo(() => rollup(rows, new Set(tickerKey.split(","))), [rows, tickerKey]);
   const active = useMemo(
     () => managers.find((m) => m.managerCik === selected) ?? null,
     [managers, selected],
@@ -232,6 +228,8 @@ export function ManagersPage({
     overlapCols[4], // Combined Value
   ];
 
+  const newestPeriod = managers.reduce((a, m) => ((m.period ?? "") > a ? m.period! : a), "");
+  const behind = managers.filter((m) => (m.period ?? "") < newestPeriod).map((m) => `${m.name} (${quarterLabel(m.period)})`);
   const leaderCols: Column<ManagerRollup>[] = [
     { key: "name", header: "Investor", value: (m) => m.name,
       render: (m) => <strong style={{ color: "var(--accent)" }}>{m.name}</strong> },
@@ -242,10 +240,12 @@ export function ManagersPage({
           <span className="muted" style={{ display: "block", fontSize: "0.82em" }}>
             ended {periodEndLabel(m.period)}
           </span>
+          {(m.period ?? "") < newestPeriod && <span className="src-warn" style={{ fontSize: "0.82em" }}>out of date</span>}
         </span>
       ) },
     { key: "filed", header: "Filed", width: "110px", value: (m) => m.filedAt ?? "",
       render: (m) => <span className="muted">{m.filedAt ? fmtDate(m.filedAt) : "—"}</span> },
+    { key: "source", header: "Source", width: "110px", value: (m) => m.accession ?? "", render: (m) => <FilingLink cik={m.managerCik} accession={m.accession} /> },
     { key: "aum", header: "13F Equity AUM", align: "right", value: (m) => m.aum ?? 0,
       render: (m) => <span className="dt-num">{fmtUSD(m.aum)}</span> },
     { key: "positions", header: "Positions", align: "right", width: "90px",
@@ -270,14 +270,6 @@ export function ManagersPage({
           ))}
         </span>
       ) },
-    { key: "source", header: "Verify", width: "110px", value: (m) => m.accession ?? "",
-      render: (m) => {
-        const href = info13fUrl(m.accession);
-        return href
-          ? <a className="mgr-file" href={href} target="_blank" rel="noopener noreferrer"
-               onClick={(e) => e.stopPropagation()} title={`Cross-check ${m.accession} on 13f.info`}>13f.info ↗</a>
-          : <span className="muted">—</span>;
-      } },
   ];
 
   const holdingCell: Column<ManagerPortfolio> = {
@@ -442,8 +434,8 @@ export function ManagersPage({
             )}
           </p>
           <div style={{ marginTop: 8 }}>
-            <span className="label-caps" style={{ marginRight: 8 }}>Verify on</span>
-            <FilingLink accession={active.accession} filedAt={active.filedAt} />
+            <span className="label-caps" style={{ marginRight: 8 }}>Source</span>
+            <FilingLink cik={active.managerCik} accession={active.accession} filedAt={active.filedAt} />
           </div>
         </div>
 
@@ -496,10 +488,12 @@ export function ManagersPage({
         <h1 className="page-title">Institutional Investors</h1>
         <p className="muted" style={{ marginTop: 4 }}>
           {tab === "investors"
-            ? <>The largest institutional investors and what they bought or sold last quarter (Form 13F-HR). Click an investor to compare its latest 13F against the prior one — new buys, added, trimmed, and sold-out positions.</>
-            : <>Stocks held in common across the tracked institutions — the consensus / crowded names. Switch to <strong>Emerging / hidden</strong> for the under-the-radar names that just crossed into consensus (not the giants everyone owns), or pick two or more investors below to see only what they <em>all</em> hold.</>}
+            ? <>What the largest institutional investors did with the stocks on your watchlist last quarter (Form 13F-HR, each investor&apos;s 50 largest positions). Click an investor to compare its latest 13F against the prior one — new buys, added, trimmed, and sold-out positions.</>
+            : <>Watchlist stocks held in common across the tracked institutions — the consensus / crowded names. Switch to <strong>Emerging / hidden</strong> for the under-the-radar names that just crossed into consensus (not the giants everyone owns), or pick two or more investors below to see only what they <em>all</em> hold.</>}
         </p>
       </div>
+      <SourceNote of={["holdings"]} calc="Quarter-to-quarter changes are calculated by Summa" />
+      {behind.length > 0 && <p className="src-note src-warn" style={{ margin: "-10px 0 16px", padding: 0 }}>No newer filing on file for {behind.join(", ")}. Counts of shared holdings still include them.</p>}
 
       <div className="page-head-row" style={{ marginBottom: 14 }}>
         <button className={`chip${tab === "investors" ? " active" : ""}`} onClick={() => setTab("investors")}>Investors</button>

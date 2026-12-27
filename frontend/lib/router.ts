@@ -7,7 +7,7 @@
 // Pages `_redirects`; `rewrites` in next.config for the dev server), and the root
 // Page reads window.location.pathname. Old `#feed` / `#c=<cik>/<tab>` links are
 // translated on load so existing bookmarks keep working.
-import { NAV_GROUPS } from "./nav";
+import { HIDDEN_NAV, NAV_GROUPS } from "./nav";
 import type { CompanyTab, MainView } from "./types";
 
 export type NavView = Exclude<MainView, "company">;
@@ -15,8 +15,8 @@ export type Route =
   | { kind: "view"; view: NavView }
   | { kind: "company"; cik: string; tab: CompanyTab };
 
-/** Every routable top-level view, from the nav config (a view can't exist without a route). */
-export const NAV_VIEWS = new Set<string>(NAV_GROUPS.flatMap((g) => g.items.map((it) => it.view)));
+/** Every routable top-level view: those in the menus plus the hidden ones (URL-only). */
+export const NAV_VIEWS = new Set<string>([...NAV_GROUPS.flatMap((g) => g.items), ...HIDDEN_NAV].map((it) => it.view));
 
 const COMPANY_TABS = new Set<string>(["overview", "strategy", "fundamentals", "peers", "ownership", "catalysts", "filings", "news"]);
 

@@ -4,8 +4,9 @@
 // the cockpit already fetched — no extra Supabase load. (The Scorecard component
 // in components/Scorecard.tsx renders the result of buildScorecard.)
 
-import { seriesFor, METRICS } from "./fundamentals";
+import { latestYoY, seriesFor, yearAgo, METRICS } from "./fundamentals";
 import { analyzeInsider } from "./insider";
+import { distinctOfferings, isDilutive, isRecentFiling } from "./pulse";
 import { fmtUSD, fmtPct, fmtDelta } from "../utils/format";
 import type {
   FinancialFact, InsiderTransaction, SecuritiesOffering, LateFiling, CorporateEvent,
@@ -31,15 +32,13 @@ export function buildScorecard(d: {
   const ocf   = seriesFor(d.facts, "cashflow", Q, METRICS.operatingCF);
   const capex = seriesFor(d.facts, "cashflow", Q, METRICS.capex);
   const last = (p: { value: number }[]) => (p.length ? p[p.length - 1].value : null);
-  const back = (p: { value: number }[], n: number) => (p.length > n ? p[p.length - 1 - n].value : null);
 
   const dims: ScoreDim[] = [];
 
   // Revenue growth (YoY)
   {
-    const cur = last(rev), yago = back(rev, 4);
-    if (cur != null && yago) {
-      const g = ((cur - yago) / Math.abs(yago)) * 100;
+    const g = latestYoY(rev);
+    if (g != null) {
       dims.push({
         label: "Revenue Growth", term: "YoY",
         grade: g >= 15 ? "strong" : g >= 5 ? "good" : g >= 0 ? "mixed" : "weak",
@@ -65,12 +64,13 @@ export function buildScorecard(d: {
   {
     const c = last(cash);
     if (c != null) {
-      const dbt = last(debt) ?? 0;
-      const ratio = dbt > 0 ? c / dbt : Infinity;
+      // Debt must be from the same date as the cash; a missing line is not zero debt.
+      const dbt = debt.find((p) => p.period === cash[cash.length - 1].period)?.value ?? null;
+      const ratio = dbt == null ? null : dbt > 0 ? c / dbt : Infinity;
       dims.push({
         label: "Balance Sheet", term: "Long-Term Debt",
-        grade: ratio >= 1.5 ? "strong" : ratio >= 0.8 ? "good" : ratio >= 0.4 ? "mixed" : "weak",
-        detail: dbt > 0 ? `${fmtUSD(c)} cash vs ${fmtUSD(dbt)} debt` : `${fmtUSD(c)} cash, minimal debt`,
+        grade: ratio == null ? "na" : ratio >= 1.5 ? "strong" : ratio >= 0.8 ? "good" : ratio >= 0.4 ? "mixed" : "weak",
+        detail: dbt == null ? `${fmtUSD(c)} cash; long-term debt not reported separately` : dbt > 0 ? `${fmtUSD(c)} cash vs ${fmtUSD(dbt)} debt` : `${fmtUSD(c)} cash, minimal debt`,
       });
     } else dims.push({ label: "Balance Sheet", grade: "na", detail: "No balance-sheet data" });
   }
@@ -78,18 +78,21 @@ export function buildScorecard(d: {
   // Cash generation (free cash flow)
   {
     const o = last(ocf);
-    if (o != null) {
-      const fcf = o - (last(capex) ?? 0);
-      const prevO = back(ocf, 4), prevFcf = prevO != null ? prevO - (back(capex, 4) ?? 0) : null;
+    const spent = capex.find((p) => p.period === ocf[ocf.length - 1]?.period)?.value ?? null;
+    if (o != null && spent == null) {
+      dims.push({ label: "Cash Generation", term: "Free Cash Flow", grade: "na", detail: `${fmtUSD(o)} operating cash; capital spending not reported separately` });
+    } else if (o != null) {
+      const fcf = o - Math.abs(spent ?? 0);
+      const prevO = yearAgo(ocf)?.value ?? null, prevFcf = prevO != null ? prevO - Math.abs(yearAgo(capex)?.value ?? 0) : null;
       const grade: Grade = fcf <= 0 ? "weak" : (prevFcf != null && fcf > prevFcf ? "strong" : "good");
       dims.push({ label: "Cash Generation", term: "Free Cash Flow", grade, detail: `${fmtUSD(fcf)} free cash flow` });
     } else dims.push({ label: "Cash Generation", grade: "na", detail: "No cash-flow data", term: "Free Cash Flow" });
   }
 
-  // Insider sentiment (trailing 90 days) — open-market conviction only. Cluster
+  // Insider sentiment (last 30 days) — open-market conviction only. Cluster
   // buying is the strongest tell; routine grants/options/tax sales don't count.
   {
-    const ins = analyzeInsider(d.insider, 90);
+    const ins = analyzeInsider(d.insider);
     if (ins.clusterBuy) {
       dims.push({ label: "Insider Sentiment", term: "Cluster buying", grade: "strong",
         detail: `Cluster buy — ${ins.distinctBuyers} insiders bought ${fmtUSD(ins.buyValue)} open-market` });
@@ -102,20 +105,20 @@ export function buildScorecard(d: {
       dims.push({ label: "Insider Sentiment", term: "Insider", grade: "mixed",
         detail: "Routine grants / options only — no open-market trades" });
     } else {
-      dims.push({ label: "Insider Sentiment", grade: "na", detail: "No recent insider trades", term: "Insider" });
+      dims.push({ label: "Insider Sentiment", grade: "na", detail: "No insider trades in the last 30 days", term: "Insider" });
     }
   }
 
   // Risk flags (late filings, restatements, dilution)
   {
-    const restate = d.events.some((e) => e.event_class === "restatement");
-    const yr = Date.now() - 365 * 86_400_000;
-    const recentOffers = d.offers.filter((o) => o.filed_at && new Date(o.filed_at).getTime() > yr);
-    const grade: Grade = (d.lateF.length || restate) ? "weak" : recentOffers.length ? "mixed" : "strong";
-    const detail = d.lateF.length ? "Late-filing notice on record"
-      : restate ? "Financial restatement on record"
-      : recentOffers.length ? `${recentOffers.length} securities offering${recentOffers.length > 1 ? "s" : ""} (dilution)`
-      : "No red flags detected";
+    const restate = d.events.some((e) => e.event_class === "restatement" && isRecentFiling(e.event_date ?? e.filed_at));
+    const recentOffers = distinctOfferings(d.offers).filter((o) => isDilutive(o) && isRecentFiling(o.filed_at));
+    const late = d.lateF.some((l) => isRecentFiling(l.filed_at));
+    const grade: Grade = (late || restate) ? "weak" : recentOffers.length ? "mixed" : "strong";
+    const detail = late ? "Late-filing notice in the last 30 days"
+      : restate ? "Financial restatement in the last 30 days"
+      : recentOffers.length ? `${recentOffers.length} securities offering${recentOffers.length > 1 ? "s" : ""} (dilution) in the last 30 days`
+      : "Nothing filed in the last 30 days";
     dims.push({ label: "Risk Flags", grade, detail, term: "NT 10-K" });
   }
 

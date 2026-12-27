@@ -25,6 +25,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 
 import db
+from ingest.polite_fetch import SourceRefused, polite_open
 import news_score
 
 try:
@@ -89,8 +90,10 @@ def _fetch_rss(ticker: str, name: str | None) -> bytes | None:
     for attempt in range(1, _MAX_ATTEMPTS + 1):
         try:
             req = urllib.request.Request(url, headers=_HEADERS)
-            with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:  # noqa: S310 (fixed https host)
+            with polite_open(req, _TIMEOUT) as resp:
                 return resp.read()
+        except SourceRefused:
+            return None
         except (urllib.error.URLError, TimeoutError, ValueError):
             if attempt == _MAX_ATTEMPTS:
                 logger.exception("  news: fetch failed for %s after %d attempts", ticker, attempt)

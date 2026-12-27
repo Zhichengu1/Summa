@@ -13,11 +13,13 @@ Values are stored in actual dollars (edgartools reports in actual units).
 
 import logging
 import math
+import os
 import re
 from datetime import date
 from typing import Any
 
 import pandas as pd
+import requests
 
 import db
 
@@ -196,7 +198,80 @@ def ingest_fundamentals(
         company, cik=cik, ticker=ticker,
         form="10-Q", period_type="quarterly", lookback=quarterly_lookback,
     )
+    total += ingest_reported_quarters(cik, ticker)
     return total
+
+
+# ─── Three-month figures as the company reported them ──────────────────────────
+# The statements above hold the 10-Q's year-to-date column. Subtracting quarters is
+# wrong for EPS when the share count moves, and for restated years, so the filer's own
+# three-month figures are stored too, under concepts no statement uses.
+_FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
+_QUARTER_FACTS: dict[str, tuple[str, list[str]]] = {
+    "summa_ReportedQuarterRevenue": ("Revenue, three months", [
+        "Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
+        "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet",
+    ]),
+    "summa_ReportedQuarterNetIncome": ("Net income, three months", ["NetIncomeLoss"]),
+    "summa_ReportedQuarterEPSDiluted": ("Diluted EPS, three months", [
+        "EarningsPerShareDiluted", "EarningsPerShareBasicAndDiluted",
+    ]),
+}
+_QUARTER_YEARS = 4
+
+
+def reported_quarters(facts: dict[str, Any]) -> dict[str, dict[str, float]]:
+    """{concept: {period_end: value}} of three-month values in an SEC company-facts payload.
+
+    The most recently filed value wins, so restatements and share splits are reflected.
+    Revenue takes the largest tag, since filers tag parts of it beside the total.
+    """
+    gaap = (facts.get("facts") or {}).get("us-gaap") or {}
+    out: dict[str, dict[str, float]] = {}
+    for concept, (_label, tags) in _QUARTER_FACTS.items():
+        best: dict[str, float] = {}
+        for tag in tags:
+            latest: dict[str, tuple[str, float]] = {}
+            for values in ((gaap.get(tag) or {}).get("units") or {}).values():
+                for v in values:
+                    if not v.get("start") or not str(v.get("form", "")).startswith("10-"):
+                        continue
+                    length = (date.fromisoformat(v["end"]) - date.fromisoformat(v["start"])).days
+                    if 75 <= length <= 105 and v["filed"] >= latest.get(v["end"], ("", 0.0))[0]:
+                        latest[v["end"]] = (v["filed"], float(v["val"]))
+            for end, (_filed, val) in latest.items():
+                if end not in best or (concept.endswith("Revenue") and val > best[end]):
+                    best[end] = val
+        out[concept] = best
+    return out
+
+
+def ingest_reported_quarters(cik: str, ticker: str) -> int:
+    """Store the three-month revenue, net income and diluted EPS the company reported."""
+    try:
+        res = requests.get(
+            _FACTS_URL.format(cik=str(cik).zfill(10)), timeout=30,
+            headers={"User-Agent": os.environ.get("EDGAR_IDENTITY", "Summa/1.0 (contact@example.com)")},
+        )
+        if res.status_code == 404:               # no XBRL company facts (foreign filers, funds)
+            return 0
+        res.raise_for_status()
+        found = reported_quarters(res.json())
+    except Exception:
+        logger.exception("  %s: SEC company facts failed", ticker)
+        return 0
+    first = date.today().year - _QUARTER_YEARS
+    rows = [
+        {
+            "cik": cik, "ticker": ticker, "statement": "income", "label": _QUARTER_FACTS[concept][0],
+            "concept": concept, "standard_concept": None, "period_end": end, "period_type": "quarterly",
+            "fiscal_year": int(end[:4]), "value": value, "display_order": 9999,
+        }
+        for concept, by_end in found.items() for end, value in by_end.items() if int(end[:4]) >= first
+    ]
+    return db.upsert_many(
+        "financial_facts", rows, on_conflict="cik,statement,concept,period_end,period_type",
+    )
 
 
 def _ingest_period(

@@ -35,6 +35,7 @@ MANAGER_KEEP_QUARTERS = 4   # manager_portfolios kept to the latest 4 13F filing
 IPO_RETENTION_DAYS = 120    # ipos pipeline rows pruned past ~4 months of inactivity
 NEWS_RETENTION_DAYS = 30    # company_news headlines pruned past a rolling 30-day window
 MARKET_NEWS_RETENTION_DAYS = 30  # market_news (Top Intelligence) pruned past a rolling 30-day window
+BOARD_RETENTION_DAYS = 30   # board_threads (economy talk) pruned past a rolling 30-day window
 REDDIT_RETENTION_DAYS = 30  # reddit_trends daily snapshots pruned past a rolling 30-day window
 CONGRESS_RETENTION_DAYS = 400  # congress_trades kept ~13 months of consensus history
 COT_RETENTION_DAYS = 1200   # cot_reports kept ~3.3y (full 156-week COT-index lookback + margin)
@@ -77,6 +78,8 @@ def run_cleanup() -> None:
     mkt_pruned = db.prune_old_market_news(MARKET_NEWS_RETENTION_DAYS)
     logger.info("Pruned %d market_news rows older than %d days", mkt_pruned, MARKET_NEWS_RETENTION_DAYS)
 
+    boards_pruned = db.prune_old_board_threads(BOARD_RETENTION_DAYS)
+    logger.info("Pruned %d board_threads rows older than %d days", boards_pruned, BOARD_RETENTION_DAYS)
     reddit_pruned = db.prune_old_reddit_trends(REDDIT_RETENTION_DAYS)
     logger.info("Pruned %d reddit_trends rows older than %d days", reddit_pruned, REDDIT_RETENTION_DAYS)
 

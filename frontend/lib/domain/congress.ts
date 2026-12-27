@@ -46,8 +46,18 @@ export function estAmount(t: CongressTrade): number {
 
 const isoDaysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
 
+/**
+ * One key per person: first and last name. The same member is filed under several ids and
+ * spellings ("John J. McGuire III", "Gilbert Ray Cisneros, Jr." / "Gilbert Cisneros").
+ */
+export function memberKey(t: { filer_id: string | null; filer_name: string | null }): string {
+  const words = (t.filer_name ?? "").normalize("NFD").toLowerCase().replace(/[^a-z\s-]/g, "").split(/\s+/)
+    .filter((w) => w && !/^(jr|sr|ii|iii|iv|hon|mr|mrs|ms|dr)$/.test(w));
+  return words.length > 1 ? `${words[0]} ${words[words.length - 1]}` : t.filer_id ?? words[0] ?? "?";
+}
+
 function addMember(map: Map<string, CongressMember>, t: CongressTrade): void {
-  const key = t.filer_id ?? t.filer_name ?? "?";
+  const key = memberKey(t);
   let m = map.get(key);
   if (!m) {
     m = { key, name: t.filer_name ?? "Unknown", party: t.party, chamber: t.chamber, state: t.state, trades: 0, est: 0, lastDate: "", lastAmount: null, owner: null };
@@ -82,7 +92,8 @@ export function mostBought(trades: CongressTrade[], windowDays = 90, top = 10): 
 
   for (const t of trades) {
     if (t.side === "exchange") continue;
-    if (t.transaction_date >= cutoff) {
+    const shown = t.filing_date ?? t.transaction_date;   // windows follow the disclosure date
+    if (shown >= cutoff) {
       const a = slot(t);
       if (t.side === "buy") {
         addMember(a.buyers, t);
@@ -92,8 +103,8 @@ export function mostBought(trades: CongressTrade[], windowDays = 90, top = 10): 
       } else {
         addMember(a.sellers, t);
       }
-    } else if (t.transaction_date >= prevCutoff && t.side === "buy") {
-      slot(t).prev.add(t.filer_id ?? t.filer_name ?? "?");
+    } else if (shown >= prevCutoff && t.side === "buy") {
+      slot(t).prev.add(memberKey(t));
     }
   }
 

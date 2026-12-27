@@ -873,3 +873,30 @@ REVOKE ALL ON theme_trends FROM anon, authenticated;
 GRANT SELECT ON theme_trends TO anon;
 DROP POLICY IF EXISTS "anon read theme_trends" ON theme_trends;
 CREATE POLICY "anon read theme_trends" ON theme_trends FOR SELECT TO anon USING (true);
+
+-- ===========================================================================
+-- board_threads — economy-related threads on 4chan's Business & Finance board.
+-- GLOBAL. Written every 2 hours by ingest/board_topics_ingest.py
+-- (summa-boards.yml) from the board's public read-only JSON API. Holds a short
+-- title, topics, reply count and link, never the post. Anonymous, unverified.
+-- ~30-day rolling window (cleanup.py prune_old_board_threads). Idempotent.
+-- ===========================================================================
+CREATE TABLE IF NOT EXISTS board_threads (
+    board          TEXT        NOT NULL,              -- 'biz'
+    thread_no      BIGINT      NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL,              -- when the thread was started
+    last_reply_at  TIMESTAMPTZ,
+    title          TEXT,                              -- NULL = withheld (offensive)
+    topics         TEXT[]      NOT NULL,              -- keys of board_topics_ingest.TOPICS
+    replies        INT         DEFAULT 0,
+    url            TEXT        NOT NULL,
+    first_seen_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (board, thread_no)
+);
+CREATE INDEX IF NOT EXISTS idx_board_threads_created ON board_threads (created_at DESC);
+
+ALTER TABLE board_threads ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON board_threads FROM anon, authenticated;
+GRANT SELECT ON board_threads TO anon;
+DROP POLICY IF EXISTS "anon read board_threads" ON board_threads;
+CREATE POLICY "anon read board_threads" ON board_threads FOR SELECT TO anon USING (true);

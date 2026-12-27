@@ -1,7 +1,7 @@
 "use client";
 // NavBar — the navigation board across the top of the app: brand · primary tabs
-// (Dashboard / Calendar / Filings / News) · a "Markets" menu for the intelligence
-// views · Guide · universal ticker search · US-session status + ET clock · the
+// (Today / Calendar / Filings / News) · a "Research" menu for the slower
+// market-wide views and the Data Guide · universal ticker search · US-session status + ET clock · the
 // watchlist-dock toggle. On narrow viewports the tabs and menu collapse into one
 // "Menu" dropdown.
 //
@@ -17,7 +17,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { FormBadge } from "../components/badges/FormBadge";
 import { Icon } from "../components/Icon";
 import { loadSecIndex, searchSec, type SecCompany } from "../lib/domain/secIndex";
-import { MARKETS_NAV, NAV_GROUPS, PRIMARY_NAV, type NavItem } from "../lib/nav";
+import { cleanTitle } from "../lib/domain/headlines";
+import { isVetted } from "../lib/domain/sources";
+import { RESEARCH_NAV, NAV_GROUPS, PRIMARY_NAV, type NavItem } from "../lib/nav";
 import { safeHref } from "../lib/utils/url";
 import { elapsed, fmtDate } from "../lib/utils/format";
 import type { CompanyTab, Filing, MainView, NewsItem } from "../lib/types";
@@ -90,7 +92,7 @@ function HoverPop({
   );
 }
 
-/** A dropdown menu of nav items (used for "Markets" and the narrow-viewport "Menu"). */
+/** A dropdown menu of nav items (used for "Research" and the narrow-viewport "Menu"). */
 function NavMenu({
   label, groups, view, badgeFor, onNavigate, onPreload, wide = false,
 }: {
@@ -100,7 +102,7 @@ function NavMenu({
   badgeFor: (v: NavView) => number;
   onNavigate: (v: NavView) => void;
   onPreload?: (v: NavView) => void;
-  /** Two-column layout for the Markets menu. */
+  /** Two-column layout for the Research menu. */
   wide?: boolean;
 }) {
   const active = groups.some((g) => g.items.some((it) => it.view === view));
@@ -175,7 +177,7 @@ function NewsPreview({ news, isNew, onCompany, onNavigate }: {
   news: NewsItem[]; isNew?: (iso: string | null | undefined) => boolean;
   onCompany: (cik: string, tab?: CompanyTab) => void; onNavigate: (v: NavView) => void;
 }) {
-  const latest = news.slice(0, 7);
+  const latest = news.filter(isVetted).slice(0, 7);
   return (
     <div className="navprev">
       <div className="navprev-head"><span className="live-dot" /> Latest headlines</div>
@@ -186,9 +188,9 @@ function NewsPreview({ news, isNew, onCompany, onNavigate }: {
           <div key={`${n.cik}:${n.guid}`} className="navprev-row navprev-news">
             <button className="navprev-tkr as-btn" onClick={() => onCompany(n.cik, "news")} title="Open the company's news">{n.ticker ?? "—"}</button>
             {href
-              ? <a className="navprev-title" href={href} target="_blank" rel="noopener noreferrer">{n.title}</a>
-              : <span className="navprev-title">{n.title}</span>}
-            <span className="navprev-age">{isNew?.(n.published_at) && <span className="new-dot">NEW</span>}{elapsed(n.published_at) || fmtDate(n.published_at)}</span>
+              ? <a className="navprev-title" href={href} target="_blank" rel="noopener noreferrer">{cleanTitle(n.title, n.source)}</a>
+              : <span className="navprev-title">{cleanTitle(n.title, n.source)}</span>}
+            <span className="navprev-age">{isNew?.(n.published_at) && <span className="new-dot">NEW</span>}{n.source} · {elapsed(n.published_at) || fmtDate(n.published_at)}</span>
           </div>
         );
       })}
@@ -271,7 +273,6 @@ export function NavBar({
   const mktOpen = isMarketOpen(et);
   const showList = open && q.trim() !== "";
   const badgeFor = (v: NavView): number => (v === "feed" ? newFilings : v === "news" ? newNews : 0);
-  const guide = NAV_GROUPS[2].items[0];
 
   return (
     <header className="navbar">
@@ -280,7 +281,7 @@ export function NavBar({
         <span className="brand-word">Summa<span className="dot">.</span></span>
       </button>
 
-      {/* Wide viewports: inline tabs + Markets menu + Guide */}
+      {/* Wide viewports: inline tabs + Research menu */}
       <nav className="nav-tabs" aria-label="Primary">
         {PRIMARY_NAV.map((it) => {
           const active = view === it.view;
@@ -314,14 +315,7 @@ export function NavBar({
           }
           return <span key={it.view} className="navmenu">{tab(false)}</span>;
         })}
-        <NavMenu label="Markets" groups={[{ items: MARKETS_NAV }]} view={view} badgeFor={badgeFor} onNavigate={onNavigate} onPreload={onPreload} wide />
-        <button
-          className={`nav-tab${view === guide.view ? " active" : ""}`}
-          onClick={() => onNavigate(guide.view)} onMouseEnter={() => onPreload?.(guide.view)} title={guide.desc}
-          aria-current={view === guide.view ? "page" : undefined}
-        >
-          {guide.label}
-        </button>
+        <NavMenu label="Research" groups={[{ items: RESEARCH_NAV }]} view={view} badgeFor={badgeFor} onNavigate={onNavigate} onPreload={onPreload} wide />
       </nav>
 
       {/* Narrow viewports: everything in one menu */}

@@ -22,6 +22,7 @@ import urllib.request
 from typing import Any
 
 import db
+from ingest.polite_fetch import SourceRefused, polite_open
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,7 @@ def _fetch_chart(ticker: str) -> dict[str, Any] | None:
     for attempt in range(1, _MAX_ATTEMPTS + 1):
         try:
             req = urllib.request.Request(url, headers=_HEADERS)
-            with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:  # noqa: S310 (fixed https host)
+            with polite_open(req, _TIMEOUT) as resp:
                 payload = json.loads(resp.read().decode("utf-8", "replace"))
             chart = (payload or {}).get("chart") or {}
             if chart.get("error"):
@@ -52,6 +53,8 @@ def _fetch_chart(ticker: str) -> dict[str, Any] | None:
                 return None
             results = chart.get("result") or []
             return results[0] if results else None
+        except SourceRefused:
+            return None
         except (urllib.error.URLError, TimeoutError, ValueError):
             if attempt == _MAX_ATTEMPTS:
                 logger.exception("  prices: fetch failed for %s after %d attempts", ticker, attempt)

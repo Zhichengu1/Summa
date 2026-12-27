@@ -75,6 +75,92 @@ def upsert_many(
     return len(rows)
 
 
+def fetch_accessions(table: str, cik: str) -> set[str]:
+    """Accession numbers stored in `table` for one company."""
+    out: set[str] = set()
+    start = 0
+    while True:
+        batch = (
+            get_client().table(table).select("accession_number").eq("cik", cik)
+            .order("id").range(start, start + _PAGE - 1).execute().data or []
+        )
+        out.update(r["accession_number"] for r in batch)
+        if len(batch) < _PAGE:
+            return out
+        start += _PAGE
+
+
+def delete_filing_rows(table: str, cik: str, accessions: list[str]) -> None:
+    """Delete one company's rows for filings that turned out not to be about it."""
+    for i in range(0, len(accessions), 50):
+        (
+            get_client().table(table).delete(returning=_RETURN_MINIMAL)
+            .eq("cik", cik).in_("accession_number", accessions[i : i + 50]).execute()
+        )
+
+
+def replace_filing_rows(
+    table: str, cik: str, accessions: list[str], rows: list[dict[str, Any]], key: list[str],
+) -> int:
+    """Make `rows` the only rows stored for these filings. Returns the number written.
+
+    New rows are upserted first; whatever else the filings had before is then removed, so
+    a corrected date or size replaces the old row instead of sitting beside it.
+    """
+    def ident(r: dict[str, Any]) -> tuple:
+        return tuple(float(r[k]) if isinstance(r[k], (int, float)) else r[k] for k in key)
+
+    before: list[dict[str, Any]] = []
+    for i in range(0, len(accessions), 20):          # small batches: a reply is capped at 1,000 rows
+        before.extend(
+            get_client().table(table).select(", ".join(["id", *key])).eq("cik", cik)
+            .in_("accession_number", accessions[i : i + 20]).execute().data or []
+        )
+    written = upsert_many(table, rows, on_conflict=",".join(key))
+    fresh = {ident(r) for r in rows}
+    # A NULL in the key never conflicts, so the upsert inserted a second copy of that row.
+    stale = [r["id"] for r in before if None in ident(r) or ident(r) not in fresh]
+    for i in range(0, len(stale), 100):
+        get_client().table(table).delete(returning=_RETURN_MINIMAL).in_("id", stale[i : i + 100]).execute()
+    return written
+
+
+def fetch_earnings_inputs(cik: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(earnings_events rows, three-month facts as reported) for one company."""
+    client = get_client()
+    events = (
+        client.table("earnings_events")
+        .select("cik, ticker, accession_number, reported_date, revenue, diluted_eps, net_income")
+        .eq("cik", cik).order("reported_date", desc=True).limit(500).execute().data or []
+    )
+    quarters = (
+        client.table("financial_facts").select("concept, period_end, value")
+        .eq("cik", cik).like("concept", "summa_ReportedQuarter%").limit(1000).execute().data or []
+    )
+    return events, quarters
+
+
+def delete_stale_13f(table: str, key: str, rows: list[dict[str, Any]]) -> None:
+    """Drop 13F rows that no longer belong to a manager's quarter, given its full new set.
+
+    `rows` is everything just written; for each (manager_name, period_of_report) in it,
+    stored rows whose `key` is not among the new ones came from a filing since amended.
+    Call only after a successful upsert of the same rows.
+    """
+    keep: dict[tuple[str, str], list[str]] = {}
+    for r in rows:
+        keep.setdefault((r["manager_name"], r["period_of_report"]), []).append(str(r[key]))
+    for (name, period), keys in keep.items():
+        try:
+            (
+                get_client().table(table).delete(returning=_RETURN_MINIMAL)
+                .eq("manager_name", name).eq("period_of_report", period)
+                .not_.in_(key, keys).execute()
+            )
+        except Exception:
+            logger.exception("clearing stale %s rows failed for %s %s", table, name, period)
+
+
 def upsert_company(row: dict[str, Any]) -> None:
     """Upsert watchlist company metadata, keyed on cik."""
     upsert("companies", row, on_conflict="cik")
@@ -127,6 +213,27 @@ def upsert_market_news(rows: list[dict[str, Any]]) -> int:
 def upsert_reddit_trends(rows: list[dict[str, Any]]) -> int:
     """Upsert daily Reddit trending-ticker snapshot rows, keyed on (trend_date, ticker)."""
     return upsert_many("reddit_trends", rows, on_conflict="trend_date,ticker")
+
+
+def upsert_board_threads(rows: list[dict[str, Any]]) -> int:
+    """Upsert economy-topic board threads, keyed on (board, thread_no).
+
+    `first_seen_at` is left to its column default so re-reads never move it.
+    """
+    return upsert_many("board_threads", rows, on_conflict="board,thread_no")
+
+
+def fetch_board_threads(since_iso: str) -> list[dict[str, Any]]:
+    """Board threads created since `since_iso`, for the topic digest. Fails soft to []."""
+    try:
+        return (
+            get_client().table("board_threads")
+            .select("thread_no, created_at, first_seen_at, title, topics, replies, url")
+            .gte("created_at", since_iso).order("created_at", desc=True).limit(1000).execute().data or []
+        )
+    except Exception:
+        logger.exception("fetch_board_threads failed")
+        return []
 
 
 def upsert_congress_trades(rows: list[dict[str, Any]]) -> int:
@@ -620,6 +727,26 @@ def _select_all(table: str, columns: str, order: str | None = None) -> list[dict
         start += _PAGE
 
 
+def fetch_manager_rows(manager_ciks: list[str]) -> list[dict[str, Any]]:
+    """Stored 13F positions for these managers only (paged), not the whole table (~1.7 MB)."""
+    out: list[dict[str, Any]] = []
+    for i in range(0, len(manager_ciks), 25):
+        start = 0
+        while True:
+            batch = (
+                get_client().table("manager_portfolios")
+                .select("manager_cik, period_of_report, cusip, shares, value, ticker, issuer")
+                .in_("manager_cik", manager_ciks[i : i + 25])
+                .order("manager_cik").order("period_of_report").order("cusip")
+                .range(start, start + _PAGE - 1).execute().data or []
+            )
+            out.extend(batch)
+            if len(batch) < _PAGE:
+                break
+            start += _PAGE
+    return out
+
+
 def fetch_watchlist() -> list[dict[str, Any]]:
     """Return the dynamic watchlist / ingest queue rows (cik, ticker, name, status)."""
     try:
@@ -844,6 +971,17 @@ def prune_old_reddit_trends(days: int = 30) -> int:
         return len(result.data or [])
     except Exception:
         logger.exception("prune_old_reddit_trends failed")
+        return 0
+
+
+def prune_old_board_threads(days: int = 30) -> int:
+    """Delete `board_threads` rows created more than `days` ago (rolling talk window)."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    try:
+        result = get_client().table("board_threads").delete().lt("created_at", cutoff).execute()
+        return len(result.data or [])
+    except Exception:
+        logger.exception("prune_old_board_threads failed")
         return 0
 
 

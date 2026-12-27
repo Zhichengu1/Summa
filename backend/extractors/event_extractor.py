@@ -9,6 +9,7 @@ Offerings:    S-3 / 424B* → securities_offerings (deal object from edgartools)
 
 import logging
 import re
+from datetime import date
 from typing import Any
 
 import db
@@ -16,62 +17,47 @@ from edgar_cache import get_company
 
 logger = logging.getLogger(__name__)
 
-# Earnings press-release (EX-99.1) parsing. Conservative by design: we only fill
-# revenue and diluted EPS from high-confidence headline phrases that large-cap
-# releases use consistently, and leave everything else NULL. Free-text guidance
-# and net-income units vary too much to trust, so we don't guess them.
-_UNIT_MULT = {"trillion": 1e12, "billion": 1e9, "million": 1e6}
-# Require a connector verb + a unit word so we only match a real headline figure.
-_RE_REVENUE = re.compile(
-    r"\brevenues?\s+(?:of|was|were|totaled|totalled|reached|grew to|increased to)\s+"
-    r"\$([\d,]+(?:\.\d+)?)\s*(trillion|billion|million)\b",
-    re.I,
-)
-# EPS must carry a decimal (kills no-decimal false positives like "$583") and sit
-# in a sane per-share range.
-_RE_EPS = re.compile(
-    r"diluted (?:earnings per share|EPS)\s+(?:of|was|were)\s+\$(\d{1,3}\.\d{2})"
-    r"|\$(\d{1,3}\.\d{2})\s+per diluted share",
-    re.I,
-)
+# Results figures come from SEC's structured data, never from press-release wording: a
+# release quotes segment revenue, full-year guidance and adjusted EPS beside the totals,
+# and picking among them by phrase was wrong about one time in six.
+_RESULT_FIELDS = {
+    "revenue": "summa_ReportedQuarterRevenue",
+    "net_income": "summa_ReportedQuarterNetIncome",
+    "diluted_eps": "summa_ReportedQuarterEPSDiluted",
+}
+# Results are announced this many days after the quarter they cover.
+_RESULT_LAG_DAYS = (5, 62)
 
 
-def _parse_earnings_press_release(filing: Any) -> dict[str, float | None]:
-    """Best-effort revenue + diluted EPS from the EX-99.1 press release.
+def figures_for(reported_date: str | None, quarters: list[dict[str, Any]]) -> dict[str, float | None]:
+    """The quarter's reported figures for a results announcement, None where not on file.
 
-    Returns {"revenue": float|None, "diluted_eps": float|None}. Never raises:
-    any failure (no exhibit, network, parse) yields Nones so the caller still
-    writes the earnings marker row.
+    None until the 10-Q is filed, and always for a fourth quarter, which companies only
+    report inside the full year.
     """
-    out: dict[str, float | None] = {"revenue": None, "diluted_eps": None}
-    try:
-        ex = next(
-            (a for a in filing.attachments
-             if str(getattr(a, "document_type", "")).upper() == "EX-99.1"),
-            None,
-        )
-        if ex is None:
-            return out
-        text = ex.text
-        text = text() if callable(text) else text
-        norm = re.sub(r"\s+", " ", str(text or ""))
-        if not norm:
-            return out
-
-        m = _RE_REVENUE.search(norm)
-        if m:
-            rev = float(m.group(1).replace(",", "")) * _UNIT_MULT[m.group(2).lower()]
-            if rev >= 1e8:  # sanity floor: ignore sub-$100M stray matches
-                out["revenue"] = rev
-
-        e = _RE_EPS.search(norm)
-        if e:
-            eps = float(e.group(1) or e.group(2))
-            if 0 < eps <= 100:
-                out["diluted_eps"] = eps
-    except Exception:
-        logger.debug("  EX-99.1 parse failed for %s", getattr(filing, "accession_no", "?"))
+    out: dict[str, float | None] = dict.fromkeys(_RESULT_FIELDS)
+    if not reported_date:
+        return out
+    day = date.fromisoformat(reported_date[:10])
+    lo, hi = _RESULT_LAG_DAYS
+    ends = {q["period_end"] for q in quarters if lo <= (day - date.fromisoformat(q["period_end"])).days <= hi}
+    if ends:
+        end = max(ends)
+        by_concept = {q["concept"]: q["value"] for q in quarters if q["period_end"] == end}
+        out = {field: by_concept.get(concept) for field, concept in _RESULT_FIELDS.items()}
     return out
+
+
+def refresh_earnings_figures(cik: str, ticker: str) -> int:
+    """Set revenue, net income and EPS on this company's results rows. Returns rows changed."""
+    events, quarters = db.fetch_earnings_inputs(cik)
+    changed = []
+    for e in events:
+        figures = figures_for(e["reported_date"], quarters)
+        if any(e[k] != v for k, v in figures.items()):
+            changed.append({"cik": cik, "ticker": ticker, "accession_number": e["accession_number"], **figures})
+    return db.upsert_many("earnings_events", changed, on_conflict="accession_number")
+
 
 # 8-K item code → event class (README catalyst taxonomy)
 _ITEM_CLASS: dict[str, str] = {
@@ -86,6 +72,15 @@ _ITEM_CLASS: dict[str, str] = {
     "7.01": "other",       "8.01": "other",        "9.01": "other",
 }
 _EARNINGS_CODE = "2.02"
+
+# Exhibit lists, and the "furnished, not filed" boilerplate around a results release
+# (its figures are parsed separately), say nothing worth storing.
+_NO_EXCERPT_ITEMS = {"2.02", "9.01"}
+_EXCERPT_MAX = 500
+# The item's own heading: "Item 5.02 Departure of Directors ...;" up to the first
+# line break, or just the number when the text has no line breaks.
+_RE_ITEM_HEADING = re.compile(r"^\s*item\s+\d+\.\s*\d+\.?[^\n]{0,200}\n", re.I)
+_RE_ITEM_NUMBER = re.compile(r"^\s*item\s+\d+\.\s*\d+\.?\s*", re.I)
 
 _NT_FORMS = ["NT 10-K", "NT 10-Q"]
 _OFFERING_FORMS = ["S-3", "424B5", "424B4", "424B3", "424B2"]
@@ -110,6 +105,26 @@ def _safe_float(v: Any) -> float | None:
         return float(v)
     except (TypeError, ValueError):
         return None
+
+
+def _item_excerpt(text: Any) -> str | None:
+    """The opening of one 8-K item in the filing's own words, without its heading.
+
+    edgartools returns the item as a plain string. The excerpt ends on a sentence when
+    one ends in the second half of the limit, otherwise on a word with an ellipsis.
+    """
+    raw = str(text or "").strip()
+    body, had_heading = _RE_ITEM_HEADING.subn("", raw, count=1)
+    if not had_heading:
+        body = _RE_ITEM_NUMBER.sub("", raw, count=1)
+    body = re.sub(r"\s+", " ", body).strip()
+    if len(body) <= _EXCERPT_MAX:
+        return body or None
+    cut = body[:_EXCERPT_MAX]
+    end = max(cut.rfind(". "), cut.rfind("; "))
+    if end >= _EXCERPT_MAX // 2:
+        return cut[: end + 1]
+    return cut.rsplit(" ", 1)[0] + "…"
 
 
 def ingest_events(cik: str, ticker: str) -> int:
@@ -156,13 +171,11 @@ def _ingest_8k(company: Any, cik: str, ticker: str) -> int:
                 event_class = _ITEM_CLASS.get(code, "other")
 
                 summary_text = None
-                try:
-                    item_obj = eightk[item]
-                    if item_obj and hasattr(item_obj, "text"):
-                        txt = str(item_obj.text or "").strip()
-                        summary_text = txt[:500] if txt else None
-                except Exception:
-                    pass
+                if code not in _NO_EXCERPT_ITEMS:
+                    try:
+                        summary_text = _item_excerpt(eightk[item])
+                    except Exception:
+                        logger.debug("  8-K item text failed for %s %s", accession_no, code)
 
                 corp_rows.append({
                     "cik": cik, "ticker": ticker,
@@ -175,14 +188,11 @@ def _ingest_8k(company: Any, cik: str, ticker: str) -> int:
                 })
 
             if has_earnings:
-                parsed = _parse_earnings_press_release(f)
                 earn_rows.append({
                     "cik": cik, "ticker": ticker,
                     "accession_number": accession_no,
                     "period": _safe_str(getattr(f, "period_of_report", None)),
                     "reported_date": event_date,
-                    "revenue": parsed["revenue"], "diluted_eps": parsed["diluted_eps"],
-                    "net_income": None,
                     "guidance_action": None,
                     "guidance_low": None, "guidance_high": None,
                     "filed_at": filed_at,
@@ -200,6 +210,7 @@ def _ingest_8k(company: Any, cik: str, ticker: str) -> int:
         written += db.upsert_many(
             "earnings_events", earn_rows, on_conflict="accession_number"
         )
+        refresh_earnings_figures(cik, ticker)
     logger.info("  %s 8-K: %d events, %d earnings markers", ticker, len(corp_rows), len(earn_rows))
     return written
 

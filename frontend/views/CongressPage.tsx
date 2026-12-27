@@ -13,6 +13,7 @@
 // sits below the consensus panels — clicking a consensus stock drills the tape
 // down to that ticker's individual trades; watchlist tickers on tape rows click
 // through to their company page.
+import { SourceNote } from "../components/SourceNote";
 import { useEffect, useMemo, useState } from "react";
 
 import { CongressBuysList } from "../components/CongressBuysList";
@@ -20,17 +21,17 @@ import { CongressPeek } from "../components/CongressPeek";
 import { DataTable, type Column } from "../components/DataTable";
 import { Icon } from "../components/Icon";
 import { Panel } from "../components/Panel";
-import { mostBought, type MostBought } from "../lib/domain/congress";
+import { memberKey, mostBought, type MostBought } from "../lib/domain/congress";
 import { usePeek } from "../lib/hooks/usePeek";
 import { ViewSkeleton } from "../components/Skeletons";
+import { watchTickers } from "../lib/utils/tickers";
 import { fetchCongressTrades } from "../lib/data/data";
 import { fmtUSD, fmtDate, fmtDelta } from "../lib/utils/format";
 import { safeHref } from "../lib/utils/url";
 import type { Company, CongressTrade } from "../lib/types";
 
-// 30/60 only: the fetch is 120 days so the previous window (momentum) is exact
-// for both, and 120d keeps the read to ~1.6k rows (see fetchCongressTrades).
-const WINDOWS = [30, 60] as const;
+// Days since disclosure. The read is 60 days, so 30 can be compared with the 30 before.
+const WINDOWS = [7, 30] as const;
 
 function partyColor(party: string | null): string {
   if (party === "D") return "#3b82f6";
@@ -99,15 +100,20 @@ export function CongressPage({ companies, onCompany, onTrack }: {
 }) {
   const [rows, setRows] = useState<CongressTrade[]>([]);
   const [loading, setLoading] = useState(true);
-  const [windowDays, setWindowDays] = useState<number>(60);   // 60d: enough disclosures to rank; 30d is sparse
-  const [minFilers, setMinFilers] = useState<number>(3);
+  const [windowDays, setWindowDays] = useState<number>(30);
+  const [minFilers, setMinFilers] = useState<number>(2);
   // Drill-down: a consensus row click narrows the tape to that ticker.
   const [detailTicker, setDetailTicker] = useState<string | null>(null);
 
+  // Only watchlist stocks are read.
+  const tickerKey = useMemo(() => watchTickers(companies).join(), [companies]);
   useEffect(() => {
-    // 120 days: the widest window (60d) plus its previous window for momentum. Cached.
-    fetchCongressTrades(120).then((r) => { setRows(r); setLoading(false); });
-  }, []);
+    let live = true;
+    fetchCongressTrades(tickerKey ? tickerKey.split(",") : [])
+      .then((r) => { if (live) { setRows(r); setLoading(false); } })
+      .catch(() => { if (live) setLoading(false); });
+    return () => { live = false; };
+  }, [tickerKey]);
 
   // Watchlist ticker → cik, for stars + click-through to the company page.
   const watchByTicker = useMemo(() => {
@@ -129,7 +135,7 @@ export function CongressPage({ companies, onCompany, onTrack }: {
 
   const inWindow = useMemo(() => {
     const cutoff = new Date(Date.now() - windowDays * 86_400_000).toISOString().slice(0, 10);
-    return rows.filter((r) => r.transaction_date >= cutoff);
+    return rows.filter((r) => (r.filing_date ?? r.transaction_date) >= cutoff);
   }, [rows, windowDays]);
 
   // Per-ticker consensus: distinct filers per side, trade counts, est. dollar
@@ -150,7 +156,7 @@ export function CongressPage({ companies, onCompany, onTrack }: {
       }
       if (t.asset_name && !a.name) a.name = t.asset_name.replace(/ - Common Stock$/i, "");
       if (t.transaction_date > a.lastDate) a.lastDate = t.transaction_date;
-      const key = t.filer_id ?? t.filer_name ?? "?";
+      const key = memberKey(t);
       const member: Member = { name: t.filer_name ?? "Unknown", party: t.party };
       if (t.side === "buy") { a.buyers.set(key, member); a.buyEst += estAmount(t); a.buyN += 1; }
       else { a.sellers.set(key, member); a.sellEst += estAmount(t); a.sellN += 1; }
@@ -180,7 +186,7 @@ export function CongressPage({ companies, onCompany, onTrack }: {
       if (r.side !== "buy" && r.side !== "sell") continue;
       const s = t[r.side];
       s.trades += 1;
-      s.members.add(r.filer_id ?? r.filer_name ?? "?");
+      s.members.add(memberKey(r));
       s.est += estAmount(r);
     }
     return t;
@@ -285,19 +291,20 @@ export function CongressPage({ companies, onCompany, onTrack }: {
   }
 
   const emptyNote = rows.length === 0
-    ? "No congressional trades yet — the summa-congress workflow writes the first batch on its next run (apply the updated schema.sql first)."
-    : `No ticker has ${minFilers}+ distinct members on this side in the last ${windowDays} days — widen the window or lower the bar.`;
+    ? "No disclosed trades by members of Congress in your watchlist stocks in the last 60 days."
+    : `No ticker has ${minFilers}+ distinct members on this side in the last ${windowDays} days — try a longer period or fewer members.`;
 
   return (
     <div>
       <div className="page-head">
         <h1 className="page-title">Congress Trades</h1>
         <div className="page-sub">
-          STOCK-Act disclosures (House PTR + Senate eFD) · consensus = {minFilers}+ distinct members on the
-          same side of one stock within the latest {windowDays} days · click a consensus stock to see its
+          Your watchlist stocks only · STOCK-Act disclosures (House PTR + Senate eFD) · consensus = {minFilers}+ distinct members on the
+          same side of one stock, disclosed in the last {windowDays} days · click a consensus stock to see its
           individual trades below · disclosures can lag trades by up to 45 days
         </div>
       </div>
+      <SourceNote of={["congress"]} calc="Dollar totals are estimates from the disclosed ranges" />
 
       <div className="toggle-row">
         {WINDOWS.map((d) => (
@@ -317,7 +324,7 @@ export function CongressPage({ companies, onCompany, onTrack }: {
 
       <Panel
         title="Most bought by Congress" count={leaders.length} flush className="cg-panel"
-        sub={`Distinct members buying · last ${windowDays}d · bar ghost = previous ${windowDays}d · click a row for its trades`}
+        sub={`Distinct members buying · disclosed in the last ${windowDays}d · bar ghost = previous ${windowDays}d · click a row for its trades`}
       >
         {leaders.length === 0 ? (
           <div className="panel-empty">{rows.length === 0 ? emptyNote : `No disclosed buys in the last ${windowDays} days.`}</div>
@@ -380,8 +387,8 @@ export function CongressPage({ companies, onCompany, onTrack }: {
 
       <div style={{ fontWeight: 700, margin: "4px 0 8px", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
         {detailTicker
-          ? `${detailTicker} — every disclosed trade · last ${windowDays} days · ${tapeRows.length}`
-          : `All disclosed trades · last ${windowDays} days · ${inWindow.length}`}
+          ? `${detailTicker} — every trade disclosed in the last ${windowDays} days · ${tapeRows.length}`
+          : `All trades disclosed in the last ${windowDays} days · ${inWindow.length}`}
         {detailTicker && (
           <button className="chip active" onClick={() => setDetailTicker(null)}
             title="Clear the ticker drill-down and show every trade in the window">

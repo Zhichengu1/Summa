@@ -41,10 +41,12 @@ export function useWatchlist() {
 
   // Seed from the ingested companies on the very first visit (no stored key yet),
   // so the list isn't empty out of the box. A returning user's curation wins.
-  const seedIfEmpty = useCallback((seed: WatchItem[]) => {
-    if (hadKey.current) return;
+  // Returns true when it changed the list.
+  const seedIfEmpty = useCallback((seed: WatchItem[]): boolean => {
+    if (hadKey.current || !seed.length) return false;
     hadKey.current = true;
     update((prev) => (prev.length ? prev : seed));
+    return true;
   }, [update]);
 
   return { items, hydrated, add, remove, seedIfEmpty };

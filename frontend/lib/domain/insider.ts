@@ -9,10 +9,10 @@
 // flags cluster buying (several distinct insiders buying in the same window),
 // the most studied bullish insider pattern.
 //
-// Note: 10b5-1 (pre-planned) status would further refine this, but the backend
-// does not yet populate `is_10b5_1` (always false), so we lean on the reliably
-// captured transaction codes instead.
+// Pre-planned (10b5-1) sales still count here; the event log labels them, because a plan
+// adopted months earlier says less about today's view than a fresh decision does.
 import type { InsiderTransaction } from "../types";
+import { RECENT_DAYS } from "../utils/window";
 
 export type InsiderRead = {
   netOpenMarket: number;   // Σ open-market buys − Σ open-market sells ($), in window
@@ -47,29 +47,10 @@ export const TX_CODE_INFO: Record<string, { label: string; meaning: string }> = 
   Z: { label: "Voting trust",     meaning: "Deposit into or withdrawal from a voting trust." },
 };
 
-/** Short human label for a Form 4 transaction code (falls back to the raw code). */
-export function txCodeLabel(code: string | null | undefined): string {
-  const c = (code ?? "").toUpperCase();
-  return TX_CODE_INFO[c]?.label ?? (c || "—");
-}
-
-/** Plain-English description of one insider trade: who, their role, and what kind. */
-export function describeInsiderTx(t: {
-  filer_title?: string | null; transaction_code?: string | null;
-  acquired_disposed?: string | null; is_10b5_1?: boolean;
-}): string {
-  const c = (t.transaction_code ?? "").toUpperCase();
-  const role = (t.filer_title ?? "").trim();
-  const kind = TX_CODE_INFO[c]?.meaning
-    ?? (t.acquired_disposed === "A" ? "Acquisition of shares." : t.acquired_disposed === "D" ? "Disposition of shares." : "Reported transaction.");
-  const plan = t.is_10b5_1 ? " Executed under a pre-arranged 10b5-1 plan, so it is less informative than a discretionary trade." : "";
-  return `${role ? role + ". " : ""}${kind}${plan}`;
-}
-
-/** Analyze a company's insider trades over a trailing window (default 90 days). */
+/** Analyze a company's insider trades over a trailing window (default 30 days). */
 export function analyzeInsider(
   txns: InsiderTransaction[],
-  windowDays = 90,
+  windowDays = RECENT_DAYS,
 ): InsiderRead {
   const cutoff = Date.now() - windowDays * 86_400_000;
   let buyValue = 0, sellValue = 0, routineValue = 0;

@@ -101,7 +101,12 @@ export type ManagerRollup = {
   priorFiledAt: string | null;    // when the prior quarter's 13F was filed (if on file)
 };
 
-export function rollup(rows: ManagerPortfolio[]): ManagerRollup[] {
+/**
+ * `only` limits positions to those tickers. Rows outside it still set each manager's latest
+ * quarter and portfolio size. Managers with nothing in `only` are left out.
+ */
+export function rollup(rows: ManagerPortfolio[], only?: ReadonlySet<string>): ManagerRollup[] {
+  const wanted = (r: ManagerPortfolio) => !only || (r.ticker != null && only.has(r.ticker.toUpperCase()));
   const byMgr = new Map<string, ManagerPortfolio[]>();
   for (const r of rows) {
     const arr = byMgr.get(r.manager_cik);
@@ -123,21 +128,22 @@ export function rollup(rows: ManagerPortfolio[]): ManagerRollup[] {
     const prior = priorPeriod ? all.filter((r) => r.period_of_report === priorPeriod) : [];
     const quarter = all.filter((r) => r.period_of_report === period);
     const holdings = quarter
-      .filter((r) => r.action !== "exited")
+      .filter((r) => r.action !== "exited" && wanted(r))
       .sort((a, b) => (b.value ?? 0) - (a.value ?? 0));
     const exits = quarter
-      .filter((r) => r.action === "exited")
+      .filter((r) => r.action === "exited" && wanted(r))
       .sort((a, b) => sellSize(b) - sellSize(a));
     // The prior quarter's actual longs (top-N as filed then), so the emerging lens
     // compares true holder counts quarter-over-quarter instead of inferring "held
     // before" from this quarter's move labels. Excludes that quarter's own exits.
-    const priorHoldings = prior.filter((r) => r.action !== "exited" && (r.shares ?? 0) > 0);
+    const priorHoldings = prior.filter((r) => r.action !== "exited" && wanted(r) && (r.shares ?? 0) > 0);
 
     // The stored pct is value / full-portfolio-total, so we can recover the
     // manager's full 13F equity AUM (top-N is only a slice of it).
-    const ref = holdings.find((h) => h.value != null && h.pct_of_portfolio);
+    const ref = quarter.find((h) => h.value != null && h.pct_of_portfolio);
     const aum = ref ? (ref.value as number) / ((ref.pct_of_portfolio as number) / 100) : null;
 
+    if (only && !holdings.length && !exits.length) continue;
     const hasMoves = quarter.some((h) => h.action);
     const topBuy = holdings
       .filter((h) => h.action && BUYS.has(h.action))

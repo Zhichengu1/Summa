@@ -1,338 +1,263 @@
 "use client";
-// Dashboard (the landing view). Top to bottom, in the order a reader wants it:
-//   • header — title, "latest filing" freshness, Add-company action
-//   • pulse strip — one compact line of watchlist-wide numbers (breadth, filings,
-//     new-since-last-visit, signals, momentum), each clickable where it has a home
-//   • heatmap — every company as a tile coloured by its 1D / YTD move; the fastest
-//     read of "what moved" and a one-click navigator
-//   • three panels — Movers (best / worst today) · Signals (from the filings) ·
-//     Earnings ahead (estimated from each company's reporting cadence) + Momentum
-//   • the full-width watchlist table (sortable, filterable)
-//   • filing volume chart + latest filings
-// Prices/technicals come from one paginated read of precomputed company_summary
-// rows (O(companies) tiny rows), falling back to a client-side raw-price compute
-// only until that precompute is populated. See "Scaling" in CLAUDE.md.
+// Dashboard (the landing view) — the daily trend desk. Three questions, in order:
+//   1. How healthy is my list?   → pulse strip (breadth above the 50/200-day averages)
+//   2. What changed?             → Needs attention · Headlines · Earnings ahead
+//   3. Where does each one stand? → the trend board (state, moves, distance to MAs)
+// Each number appears once. Logic lives in lib/domain/trendState.ts; prices come from
+// the precomputed company_summary rows, falling back to a client-side compute from raw
+// prices only until that precompute is populated. See "Scaling" in CLAUDE.md.
 import { useEffect, useMemo, useState } from "react";
 
 import { CompanyPeek } from "../components/CompanyPeek";
-import { CongressBuysList } from "../components/CongressBuysList";
-import { CongressPeek } from "../components/CongressPeek";
-import { Icon } from "../components/Icon";
 import { DataTable, type Column } from "../components/DataTable";
+import { Icon } from "../components/Icon";
 import { Panel, PanelLink } from "../components/Panel";
 import { CompanyMark } from "../components/badges/CompanyMark";
-import { FormBadge } from "../components/badges/FormBadge";
 import { Sparkline } from "../components/charts/Sparkline";
-import { StackedBarChart } from "../components/charts/charts.lazy";
-import { SignalsPanel, MomentumPanel, momentumSetups } from "./ScannerSection";
-import { fetchRecentPrices, fetchCompanySummaries, fetchCongressTradesLean } from "../lib/data/data";
-import { mostBought, type MostBought } from "../lib/domain/congress";
-import { useWatchlistPulse } from "../lib/hooks/useWatchlistPulse";
-import { usePeek } from "../lib/hooks/usePeek";
-import { buildWatchlistSignals } from "../lib/domain/pulse";
+import { fetchRecentPrices, fetchCompanySummaries } from "../lib/data/data";
 import { nextEarningsEstimate } from "../lib/domain/catalysts";
-import { profileFor } from "../lib/domain/taxonomy";
+import { cleanTitle, uniqueStories } from "../lib/domain/headlines";
+import { isVetted } from "../lib/domain/sources";
+import { SourceNote } from "../components/SourceNote";
 import { derivePriceKpis } from "../lib/domain/prices";
-import { deriveTechnicals, type Technicals } from "../lib/domain/technicals";
-import { fmtUSD, fmtPct, fmtDelta, fmtDate, elapsed } from "../lib/utils/format";
-import type { Company, Filing, DailyPrice, MainView, CompanySummary, CompanyTab, CongressTrade } from "../lib/types";
+import type { Direction } from "../lib/domain/pulse";
+import { deriveTechnicals } from "../lib/domain/technicals";
+import { TREND_STATES, attentionFor, readTrend, type AttentionItem, type TrendRead, type TrendState } from "../lib/domain/trendState";
+import { usePeek } from "../lib/hooks/usePeek";
+import { useWatchlistPulse } from "../lib/hooks/useWatchlistPulse";
+import { fmtDate, fmtDelta, fmtPct, elapsed } from "../lib/utils/format";
+import { safeHref } from "../lib/utils/url";
+import type { Company, CompanySummary, CompanyTab, DailyPrice, Filing, MainView, NewsItem } from "../lib/types";
 
-type PriceRow = { last: number | null; chg1d: number | null; ytd: number | null; offHigh: number | null; spark: number[] };
 type NavView = Exclude<MainView, "company">;
-type HeatMode = "1d" | "ytd";
 
-/** Tile tint: status colour whose opacity grows with the size of the move. */
-function heatStyle(v: number | null, mode: HeatMode): React.CSSProperties {
-  if (v == null) return { background: "var(--bg-2)" };
-  const span = mode === "1d" ? 5 : 40;                 // move that reaches full intensity
-  const a = 0.08 + Math.min(Math.abs(v), span) / span * 0.36;   // muted: 0.08 → 0.44
-  return { background: `rgba(var(${v >= 0 ? "--pos-rgb" : "--neg-rgb"}), ${a.toFixed(2)})` };
-}
+const ATTENTION_LIMIT = 10;
+const NEWS_MIN_IMPORTANCE = 5;   // the backend scorer's market-moving band
+const NEWS_DAYS = 3;
+const DIR_MARK: Record<Direction, string> = { bull: "▲", bear: "▼", flag: "◆", neutral: "●" };
 
-function PulseStat({
-  value, label, tone, onClick, title,
-}: { value: React.ReactNode; label: React.ReactNode; tone?: "accent" | "pos" | "neg"; onClick?: () => void; title?: string }) {
-  const cls = `pulse-stat${onClick ? " pulse-link" : ""}`;
-  const inner = (
-    <>
+const fmtPrice = (v: number) =>
+  `$${v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+function PulseStat({ value, label, title, tone }: {
+  value: React.ReactNode; label: string; title: string; tone?: "accent" | "pos" | "neg";
+}) {
+  return (
+    <span className="pulse-stat" title={title}>
       <span className={`pulse-value${tone ? ` tone-${tone}` : ""}`}>{value}</span>
       <span className="pulse-label">{label}</span>
-    </>
+    </span>
   );
-  return onClick
-    ? <button className={cls} onClick={onClick} title={title}>{inner}</button>
-    : <span className={cls} title={title}>{inner}</span>;
+}
+
+function TrendBadge({ state }: { state: TrendState | null }) {
+  const s = TREND_STATES.find((x) => x.key === state);
+  if (!s) return <span className="dimmed" title="Needs 200 sessions of price history">Too new</span>;
+  return <span className={`pill dir-${s.dir}`} title={s.desc}><span className="pill-status">{s.label}</span></span>;
+}
+
+/** Signed percentage cell; an unknown value stays a dash and sorts last. */
+function Pct({ v, chip = false }: { v: number | null | undefined; chip?: boolean }) {
+  if (v == null) return <span className="dimmed">—</span>;
+  return <span className={`${chip ? "chg" : "dt-num"} ${v >= 0 ? "pos" : "neg"}`}>{fmtDelta(v)}</span>;
+}
+
+function Rows({ n, h }: { n: number; h: number }) {
+  return <div className="srow-skel">{Array.from({ length: n }, (_, i) => <div key={i} className="skeleton" style={{ height: h }} />)}</div>;
 }
 
 export function OverviewPage({
-  companies, filings, onCompany, isNew, newFilings = 0, newNews = 0, onNavigate, onTrack,
+  companies, filings, news, onCompany, isNew, onNavigate,
 }: {
-  companies: Company[]; filings: Filing[];
+  companies: Company[]; filings: Filing[]; news: NewsItem[];
   onCompany: (cik: string, tab?: CompanyTab) => void;
-  /** Add a market-wide ticker (e.g. a Congress buy) to the watchlist. */
-  onTrack?: (ticker: string) => void;
   isNew?: (iso: string | null | undefined) => boolean;
-  /** New-since-last-visit counts (shared with the nav badges) for the pulse strip. */
-  newFilings?: number; newNews?: number;
   onNavigate?: (view: NavView) => void;
 }) {
-  // Per-company recent prices for the heatmap, movers and table (one batched fetch).
-  // The same series also feeds the per-company technicals → Momentum panel.
-  const [priceRows, setPriceRows] = useState<Record<string, PriceRow>>({});
-  const [techRows, setTechRows] = useState<Record<string, Technicals>>({});
-  // Raw summary rows, kept for the hover peek card (same numbers, richer flags).
+  const [trends, setTrends] = useState<Record<string, TrendRead>>({});
   const [summaryMap, setSummaryMap] = useState<Map<string, CompanySummary>>(new Map());
   const [pricesLoading, setPricesLoading] = useState(true);
-  const [heatMode, setHeatMode] = useState<HeatMode>("1d");
+  const [stateFilter, setStateFilter] = useState<TrendState | "all">("all");
+  const [showAll, setShowAll] = useState(false);
+
   const ciks = useMemo(() => companies.map((c) => c.cik), [companies]);
   const cikKey = ciks.join(",");
   useEffect(() => {
-    if (!ciks.length) { setPriceRows({}); setTechRows({}); setPricesLoading(false); return; }
+    if (!ciks.length) { setTrends({}); setPricesLoading(false); return; }
     let cancelled = false;
     setPricesLoading(true);
     const cikSet = new Set(ciks);
+    const done = (out: Record<string, TrendRead>) => { if (!cancelled) { setTrends(out); setPricesLoading(false); } };
 
-    // Fallback: compute client-side from raw prices (the original path). Capped at
-    // ~80 companies by the 20k-row fetch — used only until company_summary is
-    // populated by the backend, then the scalable path below supersedes it.
-    const computeFromRawPrices = () => {
-      fetchRecentPrices(ciks, 370).then((rows) => {
-        if (cancelled) return;
-        const by = new Map<string, DailyPrice[]>();
-        for (const r of rows) { const a = by.get(r.cik) ?? []; a.push(r); by.set(r.cik, a); }
-        const out: Record<string, PriceRow> = {};
-        const techOut: Record<string, Technicals> = {};
-        for (const [cik, prc] of by) {
-          const k = derivePriceKpis(prc);
-          const closes = prc.map((p) => p.close).filter((x): x is number => x != null);
-          const prev = closes.length > 1 ? closes[closes.length - 2] : null;
-          const chg1d = k.last != null && prev != null && prev !== 0 ? ((k.last - prev) / prev) * 100 : null;
-          out[cik] = { last: k.last, chg1d, ytd: k.retYTD, offHigh: k.pctOffHigh, spark: closes.slice(-60) };
-          techOut[cik] = deriveTechnicals(prc);
-        }
-        setPriceRows(out);
-        setTechRows(techOut);
-        setPricesLoading(false);
-      });
-    };
-
-    // Scalable path: one small paginated read of precomputed summaries (O(companies)
-    // tiny rows, not O(companies × price history)). Map them into the existing
-    // PriceRow / Technicals shapes so the table + Momentum panel are unchanged.
-    fetchCompanySummaries().then((summaries) => {
-      if (cancelled) return;
-      const scoped = summaries.filter((s) => cikSet.has(s.cik));
-      if (scoped.length === 0) { computeFromRawPrices(); return; }  // not populated yet
-      setSummaryMap(new Map(scoped.map((s) => [s.cik, s])));
-      const pr: Record<string, PriceRow> = {};
-      const tr: Record<string, Technicals> = {};
-      for (const s of scoped) {
-        pr[s.cik] = { last: s.last_close, chg1d: s.chg_1d, ytd: s.ret_ytd, offHigh: s.pct_off_high, spark: s.spark ?? [] };
-        tr[s.cik] = {
-          sma50: null, sma200: null, cross: s.ma_cross,
-          pctFrom50: s.pct_from_50, pctFrom200: s.pct_from_200,
-          rsi14: s.rsi14, volSpike: s.vol_spike, atrPct: null, histVol: null,
-          new52wHigh: !!s.new_52w_high, new52wLow: !!s.new_52w_low, asOf: s.as_of,
-        };
+    const computeFromRawPrices = () => fetchRecentPrices(ciks, 370).then((rows) => {
+      const by = new Map<string, DailyPrice[]>();
+      for (const r of rows) { const a = by.get(r.cik) ?? []; a.push(r); by.set(r.cik, a); }
+      const out: Record<string, TrendRead> = {};
+      for (const [cik, prc] of by) {
+        const k = derivePriceKpis(prc), t = deriveTechnicals(prc);
+        const closes = prc.map((p) => p.close).filter((x): x is number => x != null);
+        const prev = closes[closes.length - 2];
+        out[cik] = readTrend({
+          last: k.last, chg1d: k.last != null && prev ? ((k.last - prev) / prev) * 100 : null, offHigh: k.pctOffHigh,
+          pct50: t.pctFrom50, pct200: t.pctFrom200, rsi: t.rsi14, volX: t.volSpike,
+          cross: t.cross, high52: t.new52wHigh, low52: t.new52wLow, spark: closes.slice(-60), asOf: t.asOf,
+        });
       }
-      setPriceRows(pr);
-      setTechRows(tr);
-      setPricesLoading(false);
+      done(out);
+    });
+
+    fetchCompanySummaries(companies.map((c) => c.cik)).then((all) => {
+      if (cancelled) return;
+      const scoped = all.filter((s) => cikSet.has(s.cik));
+      if (scoped.length === 0) { void computeFromRawPrices(); return; }   // precompute not populated yet
+      setSummaryMap(new Map(scoped.map((s) => [s.cik, s])));
+      done(Object.fromEntries(scoped.map((s) => [s.cik, readTrend({
+        last: s.last_close, chg1d: s.chg_1d, offHigh: s.pct_off_high,
+        pct50: s.pct_from_50, pct200: s.pct_from_200, rsi: s.rsi14, volX: s.vol_spike,
+        cross: s.ma_cross, high52: !!s.new_52w_high, low52: !!s.new_52w_low, spark: s.spark ?? [], asOf: s.as_of,
+      })])));
     });
     return () => { cancelled = true; };
   }, [cikKey]);  // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Hover peek: heatmap tiles, movers and table rows all open the same company card.
-  const pk = usePeek({ side: "right" });
-  const peekCompany = pk.peek ? companies.find((c) => c.cik === pk.peek!.cik) ?? null : null;
-  const openFromPeek = (cik: string, tab?: CompanyTab) => { pk.close(); onCompany(cik, tab); };
-
-  // Congress tracker: one lean, cached market-wide read (120d = the 60-day window
-  // plus the previous window for momentum). Fail-soft — an empty result hides the panel.
-  const [congress, setCongress] = useState<CongressTrade[] | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    fetchCongressTradesLean(120).then((r) => { if (!cancelled) setCongress(r); }).catch(() => { if (!cancelled) setCongress([]); });
-    return () => { cancelled = true; };
-  }, []);
-  const congressTop = useMemo(() => mostBought(congress ?? [], 60, 8), [congress]);
-  const cgPeek = usePeek({ side: "right", width: 372, height: 560 });
-  const cgPeekRow: MostBought | null = cgPeek.peek ? congressTop.find((r) => r.ticker === cgPeek.peek!.cik) ?? null : null;
-  const watchedByTicker = useMemo(() => {
-    const m = new Map<string, string>();
-    for (const c of companies) if (c.ticker) m.set(c.ticker.toUpperCase(), c.cik);
-    return m;
-  }, [companies]);
-
-  // Catalyst slices for the whole watchlist (one fetch, shared with the Signals panel).
   const pulse = useWatchlistPulse(companies);
-  const signalRows = useMemo(() => buildWatchlistSignals(pulse.entries).filter((r) => r.signals.length > 0), [pulse.entries]);
-  const momentumCount = useMemo(
-    () => companies.filter((c) => techRows[c.cik] && momentumSetups(techRows[c.cik]).length > 0).length,
-    [companies, techRows],
+
+  // Estimated next report per company, from its own cadence (always labelled "~").
+  const earnings = useMemo(() => {
+    const m = new Map<string, { estDate: string; daysAway: number }>();
+    for (const e of pulse.entries) {
+      const est = nextEarningsEstimate((e.data.earnings ?? []).map((x) => x.reported_date ?? x.filed_at));
+      if (est && est.daysAway >= -10 && est.daysAway <= 75) m.set(e.cik, est);
+    }
+    return m;
+  }, [pulse.entries]);
+  const earningsAhead = useMemo(
+    () => pulse.entries
+      .flatMap((e) => { const est = earnings.get(e.cik); return est ? [{ ...e, ...est }] : []; })
+      .sort((a, b) => a.daysAway - b.daysAway).slice(0, 6),
+    [pulse.entries, earnings],
   );
 
-  // Estimated next earnings per company (from its own reporting cadence) — the
-  // "what's ahead" panel. Only cadences that look genuinely quarterly qualify.
-  const earningsAhead = useMemo(() => {
-    const out: { cik: string; ticker: string; name: string; estDate: string; daysAway: number }[] = [];
-    for (const e of pulse.entries) {
-      const dates = (e.data.earnings ?? []).map((x) => x.reported_date ?? x.filed_at);
-      const est = nextEarningsEstimate(dates);
-      if (!est || est.daysAway < -10 || est.daysAway > 75) continue;
-      out.push({ cik: e.cik, ticker: e.ticker, name: e.name, estDate: est.estDate, daysAway: est.daysAway });
-    }
-    return out.sort((a, b) => a.daysAway - b.daysAway).slice(0, 8);
-  }, [pulse.entries]);
+  const attention = useMemo(() => {
+    const score = (items: AttentionItem[]) => items.reduce((s, i) => s + i.weight, 0);
+    return pulse.entries
+      .map((e) => ({ ...e, items: attentionFor(trends[e.cik], e.data, earnings.get(e.cik)?.daysAway ?? null) }))
+      .filter((r) => r.items.length > 0)
+      .sort((a, b) => score(b.items) - score(a.items) || a.ticker.localeCompare(b.ticker));
+  }, [pulse.entries, trends, earnings]);
 
-  const volumeData = useMemo(() => {
-    const buckets = new Map<string, Record<string, number>>();
-    for (const f of filings) {
-      if (!f.filed_at) continue;
-      const d = new Date(f.filed_at);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-      const b = buckets.get(key) ?? {};
-      b[f.form_type] = (b[f.form_type] ?? 0) + 1;
-      buckets.set(key, b);
-    }
-    return Array.from(buckets.entries())
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([key, counts]) => ({ x: key, ...counts }));
-  }, [filings]);
+  // Market-moving headlines only, one per company and story, most important first.
+  const headlines = useMemo(() => {
+    const mine = new Set(ciks), seen = new Set<string>();
+    const cutoff = Date.now() - NEWS_DAYS * 86_400_000;
+    return uniqueStories(news
+      .filter((n) => mine.has(n.cik) && isVetted(n) && !!n.title && (n.importance ?? 0) >= NEWS_MIN_IMPORTANCE
+        && !!n.published_at && new Date(n.published_at).getTime() >= cutoff)
+      .sort((a, b) => (b.importance ?? 0) - (a.importance ?? 0) || (b.published_at ?? "").localeCompare(a.published_at ?? "")))
+      .map((n) => ({ ...n, title: cleanTitle(n.title, n.source) }))
+      .filter((n) => {
+        if (seen.has(n.cik) || seen.has(n.title)) return false;
+        seen.add(n.cik); seen.add(n.title);
+        return true;
+      })
+      .slice(0, 6);
+  }, [news, ciks]);
 
-  const formTypes = useMemo(() => {
-    const s = new Set<string>();
-    for (const f of filings) s.add(f.form_type);
-    return Array.from(s).sort();
-  }, [filings]);
+  const glance = useMemo(() => {
+    const reads = companies.map((c) => trends[c.cik]).filter((t): t is TrendRead => !!t);
+    const share = (k: "pct50" | "pct200") => {
+      const v = reads.map((t) => t[k]).filter((x): x is number => x != null);
+      return v.length ? { above: v.filter((x) => x >= 0).length, of: v.length } : null;
+    };
+    const moves = reads.map((t) => t.chg1d).filter((x): x is number => x != null);
+    const count: Record<TrendState, number> = { up: 0, pullback: 0, recovering: 0, down: 0 };
+    for (const t of reads) if (t.state) count[t.state]++;
+    return {
+      up: moves.filter((v) => v > 0).length, down: moves.filter((v) => v < 0).length,
+      avg: moves.length ? moves.reduce((s, v) => s + v, 0) / moves.length : null,
+      a50: share("pct50"), a200: share("pct200"), count,
+      asOf: reads.map((t) => t.asOf).filter((x): x is string => !!x).sort().at(-1) ?? null,
+    };
+  }, [companies, trends]);
 
-  const lastFiling = useMemo(() => {
-    const m = new Map<string, Filing>();
-    for (const f of [...filings].reverse()) {
-      if (!m.has(f.cik)) m.set(f.cik, f);
-    }
-    return m;
-  }, [filings]);
+  const boardRows = useMemo(
+    () => (stateFilter === "all" ? companies : companies.filter((c) => trends[c.cik]?.state === stateFilter)),
+    [companies, trends, stateFilter],
+  );
 
   const cnt30 = useMemo(() => {
     const cutoff = Date.now() - 30 * 86_400_000;
     const m = new Map<string, number>();
-    for (const f of filings) {
-      if (f.filed_at && new Date(f.filed_at).getTime() > cutoff)
-        m.set(f.cik, (m.get(f.cik) ?? 0) + 1);
-    }
+    for (const f of filings) if (f.filed_at && new Date(f.filed_at).getTime() > cutoff) m.set(f.cik, (m.get(f.cik) ?? 0) + 1);
     return m;
   }, [filings]);
 
-  // Header + pulse-strip numbers.
-  const glance = useMemo(() => {
-    const cutoff7 = Date.now() - 7 * 86_400_000;
-    let filings7 = 0;
-    let latest: string | null = null;
-    for (const f of filings) {
-      if (!f.filed_at) continue;
-      if (new Date(f.filed_at).getTime() > cutoff7) filings7++;
-      if (!latest || f.filed_at > latest) latest = f.filed_at;
-    }
-    let up = 0, down = 0, sum = 0, n = 0;
-    for (const c of companies) {
-      const v = priceRows[c.cik]?.chg1d;
-      if (v == null) continue;
-      if (v >= 0) up++; else down++;
-      sum += v; n++;
-    }
-    return { filings7, latest, up, down, avg1d: n ? sum / n : null };
-  }, [filings, companies, priceRows]);
+  // Hover peek: attention rows and board rows open the same company card.
+  const pk = usePeek({ side: "right" });
+  const peekCompany = pk.peek ? companies.find((c) => c.cik === pk.peek!.cik) ?? null : null;
+  const open = (cik: string, tab?: CompanyTab) => { pk.close(); onCompany(cik, tab); };
 
-  // Heatmap tiles: every company, sorted by the active move (best first).
-  const heatTiles = useMemo(() => {
-    const val = (c: Company) => (heatMode === "1d" ? priceRows[c.cik]?.chg1d : priceRows[c.cik]?.ytd) ?? null;
-    return companies
-      .map((c) => ({ c, v: val(c), last: priceRows[c.cik]?.last ?? null }))
-      .sort((a, b) => (b.v ?? -Infinity) - (a.v ?? -Infinity) || (a.c.ticker ?? "").localeCompare(b.c.ticker ?? ""));
-  }, [companies, priceRows, heatMode]);
-
-  // Movers: best and worst 1D moves (only companies with a close).
-  const movers = useMemo(() => {
-    const rows = companies
-      .map((c) => ({ c, v: priceRows[c.cik]?.chg1d ?? null, last: priceRows[c.cik]?.last ?? null }))
-      .filter((r): r is { c: Company; v: number; last: number | null } => r.v != null)
-      .sort((a, b) => b.v - a.v);
-    const up = rows.filter((r) => r.v > 0).slice(0, 5);
-    const down = rows.filter((r) => r.v < 0).slice(-5).reverse();
-    return { up, down };
-  }, [companies, priceRows]);
-
-  // Watchlist filings, newest first, for the bottom panel.
-  const latestFilings = useMemo(() => {
-    const mine = new Set(ciks);
-    return filings.filter((f) => mine.has(f.cik)).slice(0, 8);
-  }, [filings, ciks]);
+  const pctCol = (key: string, header: string, get: (t: TrendRead) => number | null, chip = false, className?: string): Column<Company> => ({
+    key, header, align: "right", className,
+    value: (c) => { const t = trends[c.cik]; return t ? get(t) : null; },
+    render: (c) => { const t = trends[c.cik]; return <Pct v={t ? get(t) : null} chip={chip} />; },
+  });
 
   const cols: Column<Company>[] = [
     {
-      key: "ticker", header: "Company", width: "260px",
-      value: (c) => c.ticker ?? "",
-      render: (c) => {
-        const p = profileFor(c.ticker, c.sector, c.industry, c.cik);
-        const ind = p && p.industry !== "—" ? p.industry : p && p.sector !== "—" ? p.sector : null;
-        return (
-          <div className="co-cell">
-            <CompanyMark ticker={c.ticker ?? "?"} size={28} />
-            <div className="co-cell-text">
-              <span className="co-cell-tkr">{c.ticker}</span>
-              <span className="co-cell-name">{c.name}{ind ? <span className="co-cell-ind"> · {ind}</span> : null}</span>
-            </div>
+      key: "ticker", header: "Company", width: "220px",
+      value: (c) => `${c.ticker ?? ""} ${c.name ?? ""}`,
+      render: (c) => (
+        <div className="co-cell">
+          <CompanyMark ticker={c.ticker ?? "?"} size={26} />
+          <div className="co-cell-text">
+            <span className="co-cell-tkr">{c.ticker}</span>
+            <span className="co-cell-name">{c.name}</span>
           </div>
-        );
-      },
+        </div>
+      ),
     },
     {
-      key: "last", header: "Last", align: "right", width: "84px",
-      value: (c) => priceRows[c.cik]?.last ?? -1,
-      render: (c) => { const p = priceRows[c.cik]; return p?.last != null ? <span className="dt-num strong">{fmtUSD(p.last)}</span> : <span className="dimmed">—</span>; },
+      key: "state", header: "Trend", width: "112px",
+      value: (c) => { const i = TREND_STATES.findIndex((s) => s.key === trends[c.cik]?.state); return i < 0 ? null : TREND_STATES.length - i; },
+      render: (c) => <TrendBadge state={trends[c.cik]?.state ?? null} />,
     },
     {
-      key: "chg1d", header: "1D", align: "right", width: "82px",
-      value: (c) => priceRows[c.cik]?.chg1d ?? -999,
-      render: (c) => { const v = priceRows[c.cik]?.chg1d; return v != null ? <span className={`chg ${v >= 0 ? "pos" : "neg"}`}>{fmtDelta(v)}</span> : <span className="dimmed">—</span>; },
+      key: "last", header: "Last", align: "right",
+      value: (c) => trends[c.cik]?.last ?? null,
+      render: (c) => { const v = trends[c.cik]?.last; return v != null ? <span className="dt-num strong">{fmtPrice(v)}</span> : <span className="dimmed">—</span>; },
     },
+    pctCol("chg1d", "1D", (t) => t.chg1d, true),
+    pctCol("chg5d", "5D", (t) => t.chg5d),
+    pctCol("chg1m", "1M", (t) => t.chg1m),
     {
-      key: "ytd", header: "YTD", align: "right", width: "82px",
-      value: (c) => priceRows[c.cik]?.ytd ?? -999,
-      render: (c) => { const v = priceRows[c.cik]?.ytd; return v != null ? <span className={`dt-num ${v >= 0 ? "pos" : "neg"}`}>{fmtDelta(v)}</span> : <span className="dimmed">—</span>; },
-    },
-    {
-      key: "offhi", header: "vs 52w high", align: "right", width: "104px",
-      value: (c) => priceRows[c.cik]?.offHigh ?? -999,
-      render: (c) => { const v = priceRows[c.cik]?.offHigh; return v != null ? <span className={`dt-num ${v > -3 ? "pos" : v < -25 ? "neg" : "muted"}`}>{fmtPct(v)}</span> : <span className="dimmed">—</span>; },
-    },
-    {
-      key: "trend", header: "3-month", width: "96px",
+      key: "spark", header: "1-month", width: "96px", className: "col-opt",
       value: () => "",
-      render: (c) => { const s = priceRows[c.cik]?.spark; return s && s.length > 1 ? <Sparkline values={s} width={80} height={22} /> : <span className="dimmed">—</span>; },
+      render: (c) => { const s = trends[c.cik]?.spark; return s && s.length > 1 ? <Sparkline values={s.slice(-22)} width={80} height={22} /> : <span className="dimmed">—</span>; },
     },
+    pctCol("pct50", "vs 50d", (t) => t.pct50),
+    pctCol("pct200", "vs 200d", (t) => t.pct200),
     {
-      key: "last_filing", header: "Last filing",
-      value: (c) => lastFiling.get(c.cik)?.filed_at ?? "",
+      key: "rsi", header: "RSI", align: "right",
+      value: (c) => { const t = trends[c.cik]; return t?.traded ? t.rsi : null; },
       render: (c) => {
-        const lf = lastFiling.get(c.cik);
-        if (!lf) return <span className="dimmed">—</span>;
-        const ago = elapsed(lf.filed_at);
-        return (
-          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            <FormBadge form={lf.form_type} />
-            <span className="muted" title={fmtDate(lf.filed_at)}>{ago || fmtDate(lf.filed_at)}</span>
-          </div>
-        );
+        const t = trends[c.cik];
+        if (!t?.traded || t.rsi == null) return <span className="dimmed">—</span>;
+        const hot = t.rsi >= 70 || t.rsi <= 30;
+        return <span className={`dt-num${hot ? " rsi-hot" : " muted"}`} title={t.rsi >= 70 ? "Overbought" : t.rsi <= 30 ? "Oversold" : "Neutral"}>{t.rsi.toFixed(0)}</span>;
       },
     },
     {
-      key: "cnt", header: "30d", align: "right", width: "60px",
-      value: (c) => cnt30.get(c.cik) ?? 0,
+      key: "offhi", header: "Off high", align: "right", className: "col-opt",
+      value: (c) => trends[c.cik]?.offHigh ?? null,
+      render: (c) => <span className="dt-num muted">{fmtPct(trends[c.cik]?.offHigh)}</span>,
+    },
+    {
+      key: "earn", header: "Earnings", align: "right", className: "col-opt",
+      value: (c) => earnings.get(c.cik)?.daysAway ?? null,
       render: (c) => {
-        const n = cnt30.get(c.cik) ?? 0;
-        return n > 0 ? <span className="count-pill">{n}</span> : <span className="dimmed">0</span>;
+        const e = earnings.get(c.cik);
+        return e ? <span className="dt-num muted" title={`Estimated ${fmtDate(e.estDate, { utc: true })}`}>{e.daysAway < 0 ? "due" : `~${e.daysAway}d`}</span> : <span className="dimmed">—</span>;
       },
     },
   ];
@@ -343,277 +268,153 @@ export function OverviewPage({
       <div>
         <div className="page-head">
           <h1 className="page-title">Welcome to Summa</h1>
-          <div className="page-sub">A research dashboard over every price-relevant SEC dataset. Add a company to get started.</div>
+          <div className="page-sub">Add the stocks you own or follow to see their trend and what changed each day.</div>
         </div>
-        <div className="onboard">
-          <div className="onboard-step">
-            <span className="onboard-num">1</span>
-            <div>
-              <div className="onboard-title">Add companies to your watchlist</div>
-              <div className="onboard-body">Search any US ticker or company name in the bar above, or use the Add companies page.</div>
-              <button className="btn-primary" onClick={() => onNavigate?.("search")}><Icon name="search" size={14} /> Find a company</button>
-            </div>
-          </div>
-          <div className="onboard-step">
-            <span className="onboard-num">2</span>
-            <div>
-              <div className="onboard-title">Wait for the first ingest</div>
-              <div className="onboard-body">The pipeline runs every 10 minutes and pulls filings, fundamentals, insider and institutional data, prices and news for each new company.</div>
-            </div>
-          </div>
-          <div className="onboard-step">
-            <span className="onboard-num">3</span>
-            <div>
-              <div className="onboard-title">Read the signals</div>
-              <div className="onboard-body">This page then shows live signals and momentum setups; each company page has a health check, catalysts, ownership and fundamentals.</div>
-              <button className="btn-ghost" onClick={() => onNavigate?.("guide")}><Icon name="guide" size={14} /> What the data means</button>
-            </div>
-          </div>
-        </div>
+        <button className="btn-primary" onClick={() => onNavigate?.("search")}><Icon name="search" size={14} /> Find a company</button>
       </div>
     );
   }
 
-  const newTotal = newFilings + newNews;
-  const heatLabel = heatMode === "1d" ? "last session" : "year to date";
+  const loading = pricesLoading || pulse.loading;
+  const visible = showAll ? attention : attention.slice(0, ATTENTION_LIMIT);
+  const soon = earningsAhead.filter((e) => e.daysAway >= 0 && e.daysAway <= 14).length;
 
   return (
     <div className="dash">
       <header className="dash-head">
         <div>
-          <h1 className="page-title">Dashboard</h1>
-          <div className="page-sub">{companies.length} compan{companies.length === 1 ? "y" : "ies"} · last close and latest SEC filings</div>
+          <h1 className="page-title">Today</h1>
+          <div className="page-sub">{glance.asOf ? `Prices as of the ${fmtDate(glance.asOf, { utc: true })} close` : "Waiting for the first closing prices"}</div>
         </div>
-        <div className="dash-actions">
-          {glance.latest && (
-            <span className="dash-updated" title={`Latest filing across your watchlist: ${fmtDate(glance.latest)}`}>
-              <span className="live-dot" /> Latest filing {elapsed(glance.latest)}
-            </span>
-          )}
-          <button className="btn-ghost" onClick={() => onNavigate?.("search")}><Icon name="plus" size={14} strokeWidth={2.25} /> Add company</button>
-        </div>
+        <button className="btn-ghost" onClick={() => onNavigate?.("search")}><Icon name="plus" size={14} strokeWidth={2.25} /> Add company</button>
       </header>
 
-      {/* Pulse strip — the whole watchlist in one line */}
-      <div className="pulse-strip" role="list">
-        <PulseStat value={companies.length} label="companies" title="Companies on your watchlist" />
+      <div className="pulse-strip">
         <PulseStat
-          value={<><span className="pos">▲ {glance.up}</span> <span className="pulse-sep">·</span> <span className="neg">▼ {glance.down}</span></>}
-          label="up · down, last close" title="How many closed up vs down in the last session"
+          value={<><span className="pos">▲ {glance.up}</span> <span className="neg">▼ {glance.down}</span></>}
+          label="last session" title="Companies that closed up vs down in the last session"
         />
         <PulseStat
-          value={glance.avg1d != null ? fmtDelta(glance.avg1d) : "—"}
-          tone={glance.avg1d == null ? undefined : glance.avg1d >= 0 ? "pos" : "neg"}
-          label="average move" title="Average 1-day change across the watchlist (equal-weighted)"
+          value={fmtDelta(glance.avg)} tone={glance.avg == null ? undefined : glance.avg >= 0 ? "pos" : "neg"}
+          label="average move" title="Average 1-day change across your watchlist, equal-weighted"
         />
-        <PulseStat
-          value={glance.filings7} label="filings · 7d"
-          onClick={() => onNavigate?.("feed")} title="Filings in the last 7 days — open the feed"
-        />
-        <PulseStat
-          value={newTotal} tone={newTotal > 0 ? "accent" : undefined}
-          label={newTotal > 0 ? `new since last visit (${newFilings} filings · ${newNews} headlines)` : "new since last visit"}
-          onClick={() => onNavigate?.(newNews > newFilings ? "news" : "feed")}
-          title="Filings and headlines since you were last here"
-        />
-        <PulseStat
-          value={pulse.loading ? "…" : signalRows.length} label="with signals"
-          title="Companies with at least one actionable signal from their filings"
-        />
-        <PulseStat
-          value={pricesLoading ? "…" : momentumCount} label="momentum setups"
-          title="Companies with a breakout, MA cross, RSI extreme or volume spike"
-        />
+        <PulseStat value={glance.a50 ? `${glance.a50.above} / ${glance.a50.of}` : "—"} label="above 50-day" title="Short-term breadth: companies above their 50-day average" />
+        <PulseStat value={glance.a200 ? `${glance.a200.above} / ${glance.a200.of}` : "—"} label="above 200-day" title="Long-term breadth: companies above their 200-day average" />
+        <PulseStat value={loading ? "…" : attention.length} tone={attention.length ? "accent" : undefined} label="need attention" title="Companies with a price event, a fresh catalyst or a report coming up" />
+        <PulseStat value={pulse.loading ? "…" : soon} label="report in 14 days" title="Estimated from each company's own reporting cadence" />
       </div>
 
-      {/* Heatmap — every company as a tile, coloured by the move */}
-      <Panel
-        title="Heatmap" count={companies.length}
-        sub={`${heatMode === "1d" ? "1-day" : "Year-to-date"} move · last close`}
-        actions={
-          <div className="seg" role="group" aria-label="Heatmap period">
-            <button className={`seg-btn${heatMode === "1d" ? " active" : ""}`} onClick={() => setHeatMode("1d")}>1D</button>
-            <button className={`seg-btn${heatMode === "ytd" ? " active" : ""}`} onClick={() => setHeatMode("ytd")}>YTD</button>
-          </div>
-        }
-      >
-        {pricesLoading ? (
-          <div className="heat-grid">
-            {companies.slice(0, 16).map((c) => <div key={c.cik} className="skeleton heat-skel" />)}
-          </div>
-        ) : (
-          <div className="heat-grid">
-            {heatTiles.map(({ c, v, last }) => (
-              <button
-                key={c.cik} className="heat-tile" style={heatStyle(v, heatMode)}
-                onClick={() => openFromPeek(c.cik)}
-                onMouseEnter={(e) => pk.enter(c.cik, e.currentTarget)} onMouseLeave={pk.leave}
-                onFocus={(e) => pk.enter(c.cik, e.currentTarget, true)} onBlur={pk.leave}
-                title={`${c.name ?? c.ticker} · ${last != null ? fmtUSD(last) : "no price"} · ${v != null ? `${fmtDelta(v)} ${heatLabel}` : "no move data"}`}
-              >
-                <span className="heat-tkr">{c.ticker}</span>
-                <span className="heat-chg">{v != null ? fmtDelta(v) : "—"}</span>
-                <span className="heat-px">{last != null ? fmtUSD(last) : ""}</span>
-              </button>
-            ))}
-          </div>
-        )}
-      </Panel>
-
-      {/* Movers · Signals · Ahead */}
-      <div className="dash-row3">
-        <div className="dash-stack">
-        <Panel title="Movers" sub="1-day · last close" flush>
-          {pricesLoading ? (
-            <div className="srow-skel">{[0, 1, 2, 3].map((i) => <div key={i} className="skeleton" style={{ height: 40 }} />)}</div>
-          ) : movers.up.length + movers.down.length === 0 ? (
-            <div className="panel-empty">No price data yet — prices arrive with the next pipeline run.</div>
+      <div className="dash-row2">
+        <Panel title="Needs attention" count={loading ? undefined : attention.length} sub="Last session, last 7 days of filings, reports within 14 days" flush source={<SourceNote of={["prices", "events", "insiders", "filings"]} calc="Flags are worked out by Summa; open a company for the filing behind each one" />}>
+          {loading ? <Rows n={6} h={44} /> : attention.length === 0 ? (
+            <div className="panel-empty">Nothing changed that needs a look. No price events, new catalysts or reports due.</div>
           ) : (
-            <div className="movers">
-              <div className="movers-col">
-                <div className="movers-head pos">▲ Gainers</div>
-                {movers.up.length === 0 && <div className="movers-none">None up today</div>}
-                {movers.up.map(({ c, v, last }) => (
-                  <button
-                    key={c.cik} className="mover" onClick={() => openFromPeek(c.cik)} title={c.name ?? ""}
-                    onMouseEnter={(e) => pk.enter(c.cik, e.currentTarget)} onMouseLeave={pk.leave}
-                    onFocus={(e) => pk.enter(c.cik, e.currentTarget, true)} onBlur={pk.leave}
-                  >
-                    <CompanyMark ticker={c.ticker ?? "?"} size={22} />
-                    <span className="mover-tkr">{c.ticker}</span>
-                    <span className="mover-px">{last != null ? fmtUSD(last) : ""}</span>
-                    <span className="chg pos">{fmtDelta(v)}</span>
-                  </button>
-                ))}
-              </div>
-              <div className="movers-col">
-                <div className="movers-head neg">▼ Losers</div>
-                {movers.down.length === 0 && <div className="movers-none">None down today</div>}
-                {movers.down.map(({ c, v, last }) => (
-                  <button
-                    key={c.cik} className="mover" onClick={() => openFromPeek(c.cik)} title={c.name ?? ""}
-                    onMouseEnter={(e) => pk.enter(c.cik, e.currentTarget)} onMouseLeave={pk.leave}
-                    onFocus={(e) => pk.enter(c.cik, e.currentTarget, true)} onBlur={pk.leave}
-                  >
-                    <CompanyMark ticker={c.ticker ?? "?"} size={22} />
-                    <span className="mover-tkr">{c.ticker}</span>
-                    <span className="mover-px">{last != null ? fmtUSD(last) : ""}</span>
-                    <span className="chg neg">{fmtDelta(v)}</span>
-                  </button>
-                ))}
-              </div>
+            <div className="srow-list">
+              {visible.map((r) => (
+                <button
+                  key={r.cik} className="att-row" onClick={() => open(r.cik)}
+                  onMouseEnter={(e) => pk.enter(r.cik, e.currentTarget, false, { x: e.clientX, y: e.clientY })} onMouseLeave={pk.leave}
+                >
+                  <span className="att-tkr">{r.ticker}</span>
+                  <Pct v={trends[r.cik]?.chg1d} chip />
+                  <span className="srow-pills">
+                    {r.items.map((s) => (
+                      <span key={s.label} className={`pill dir-${s.dir}`} title={s.detail}>
+                        <span className="pill-mark" aria-hidden>{DIR_MARK[s.dir]}</span>
+                        <span className="pill-status">{s.label}</span>
+                      </span>
+                    ))}
+                  </span>
+                </button>
+              ))}
+              {attention.length > ATTENTION_LIMIT && (
+                <button className="panel-more" onClick={() => setShowAll((v) => !v)}>
+                  {showAll ? "Show fewer" : `Show all ${attention.length}`}
+                </button>
+              )}
             </div>
           )}
         </Panel>
 
-        <Panel
-          title="Congress buys" count={congressTop.length} flush
-          sub="Most distinct members buying · 60d"
-          actions={<PanelLink onClick={() => onNavigate?.("congress")} title="Open the Congress tracker">View all <Icon name="arrow-right" size={12} /></PanelLink>}
-        >
-          {congress == null ? (
-            <div className="srow-skel">{[0, 1, 2, 3].map((i) => <div key={i} className="skeleton" style={{ height: 30 }} />)}</div>
-          ) : congressTop.length === 0 ? (
-            <div className="panel-empty">No congressional buys disclosed in the last 60 days.</div>
-          ) : (
-            <CongressBuysList
-              rows={congressTop} watchedCiks={watchedByTicker} compact
-              onOpen={(cik) => { cgPeek.close(); onCompany(cik); }} onTrack={onTrack} onDrill={() => { cgPeek.close(); onNavigate?.("congress"); }}
-              onRowEnter={(r, el, now) => cgPeek.enter(r.ticker, el, now)} onRowLeave={cgPeek.leave}
-            />
-          )}
-        </Panel>
-        </div>
-
-        <SignalsPanel entries={pulse.entries} loading={pulse.loading} onCompany={onCompany} isNew={isNew} limit={6} />
-
         <div className="dash-stack">
           <Panel
-            title="Earnings ahead" count={earningsAhead.length} flush
-            sub="Estimated from reporting cadence"
+            title="Headlines" sub={`Most important, last ${NEWS_DAYS} days`} flush source={<SourceNote of={["news"]} />}
+            actions={<PanelLink onClick={() => onNavigate?.("news")} title="Open the news feed">All news <Icon name="arrow-right" size={12} /></PanelLink>}
           >
-            {pulse.loading ? (
-              <div className="srow-skel">{[0, 1, 2].map((i) => <div key={i} className="skeleton" style={{ height: 36 }} />)}</div>
-            ) : earningsAhead.length === 0 ? (
-              <div className="panel-empty">No report expected in the next ~10 weeks (needs three past reports to estimate).</div>
+            {headlines.length === 0 ? (
+              <div className="panel-empty">No market-moving headlines for your companies.</div>
+            ) : (
+              <div className="mini-list">
+                {headlines.map((n) => {
+                  const href = safeHref(n.link);
+                  return (
+                    <div key={`${n.cik}:${n.guid}`} className="mini-row head-row">
+                      <button className="mini-tkr as-btn" onClick={() => open(n.cik, "news")} title="Open this company's news">{n.ticker}</button>
+                      {href
+                        ? <a className="mini-name" href={href} target="_blank" rel="noopener noreferrer" title={n.title ?? ""}>{n.title}</a>
+                        : <span className="mini-name" title={n.title ?? ""}>{n.title}</span>}
+                      <span className="mini-age">{isNew?.(n.published_at) && <span className="new-dot">NEW</span>}{n.source} · {elapsed(n.published_at)}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </Panel>
+
+          <Panel title="Earnings ahead" sub="Estimated from reporting cadence" flush source={<SourceNote of={["events"]} calc="Dates are Summa's estimate, not announced by the company" />}>
+            {pulse.loading ? <Rows n={3} h={34} /> : earningsAhead.length === 0 ? (
+              <div className="panel-empty">No report expected in the next 10 weeks.</div>
             ) : (
               <div className="mini-list">
                 {earningsAhead.map((e) => (
-                  <button key={e.cik} className="mini-row ahead-row" onClick={() => onCompany(e.cik)} title={`${e.name} · estimated ${fmtDate(e.estDate)}`}>
+                  <button key={e.cik} className="mini-row ahead-row" onClick={() => open(e.cik, "catalysts")}>
                     <span className={`ahead-days${e.daysAway < 0 ? " overdue" : e.daysAway <= 7 ? " soon" : ""}`}>
                       {e.daysAway < 0 ? "due" : e.daysAway === 0 ? "today" : `${e.daysAway}d`}
                     </span>
                     <span className="mini-tkr">{e.ticker}</span>
                     <span className="mini-name">{e.name}</span>
-                    <span className="mini-age">~{fmtDate(e.estDate)}</span>
+                    <span className="mini-age">~{fmtDate(e.estDate, { utc: true })}</span>
                   </button>
                 ))}
               </div>
             )}
           </Panel>
-          <MomentumPanel companies={companies} tech={techRows} onCompany={onCompany} limit={5} />
         </div>
       </div>
 
-      {/* The full watchlist */}
-      <Panel title="Watchlist" count={companies.length} flush>
-        <DataTable
-          columns={cols} rows={companies} rowKey={(c) => c.cik}
-          onRowClick={(c) => openFromPeek(c.cik)}
-          onRowEnter={(c, el, now) => pk.enter(c.cik, el, now)} onRowLeave={pk.leave}
-          initialSort={{ key: "ticker", dir: "asc" }}
-          filterable filterPlaceholder="Filter by ticker, name or industry…"
-          empty="No companies." flush dense
-        />
+      <Panel
+        title="Trend board" count={boardRows.length} flush className="board" source={<SourceNote of={["prices"]} calc="Averages and trend labels are calculated by Summa" asOf={glance.asOf} maxAgeDays={5} />}
+        sub="Last close vs the 50-day and 200-day averages"
+        actions={
+          <div className="seg" role="group" aria-label="Filter by trend">
+            <button className={`seg-btn${stateFilter === "all" ? " active" : ""}`} aria-pressed={stateFilter === "all"} onClick={() => setStateFilter("all")}>All</button>
+            {TREND_STATES.map((s) => (
+              <button
+                key={s.key} className={`seg-btn dir-${s.dir}${stateFilter === s.key ? " active" : ""}`} title={s.desc}
+                aria-pressed={stateFilter === s.key}
+                onClick={() => setStateFilter(stateFilter === s.key ? "all" : s.key)}
+              >{s.label} {glance.count[s.key]}</button>
+            ))}
+          </div>
+        }
+      >
+        {pricesLoading ? <Rows n={8} h={36} /> : (
+          <DataTable
+            columns={cols} rows={boardRows} rowKey={(c) => c.cik}
+            onRowClick={(c) => open(c.cik)}
+            onRowEnter={(c, el, now) => pk.enter(c.cik, el, now)} onRowLeave={pk.leave}
+            initialSort={{ key: "pct200", dir: "desc" }}
+            empty="No companies in this trend." flush dense
+          />
+        )}
       </Panel>
 
-      <div className="dash-row2">
-        {volumeData.length > 1 && (
-          <Panel title="Filing volume" sub="Per month, by form type">
-            <StackedBarChart
-              data={volumeData}
-              keys={formTypes.map((ft) => ({ key: ft, name: ft }))}
-              title=""
-            />
-          </Panel>
-        )}
-        <Panel
-          title="Latest filings" flush
-          actions={<PanelLink onClick={() => onNavigate?.("feed")} title="Open the full filings feed">View all <Icon name="arrow-right" size={12} /></PanelLink>}
-        >
-          {latestFilings.length === 0 ? (
-            <div className="panel-empty">No filings yet for your watchlist.</div>
-          ) : (
-            <div className="mini-list">
-              {latestFilings.map((f) => (
-                <button key={f.accession_number} className="mini-row" onClick={() => onCompany(f.cik)} title={`${f.company_name ?? ""} · ${fmtDate(f.filed_at)}`}>
-                  <FormBadge form={f.form_type} />
-                  <span className="mini-tkr">{f.ticker}</span>
-                  <span className="mini-name">{f.company_name}</span>
-                  <span className="mini-age">{isNew?.(f.filed_at) && <span className="new-dot">NEW</span>}{elapsed(f.filed_at) || fmtDate(f.filed_at)}</span>
-                </button>
-              ))}
-            </div>
-          )}
-        </Panel>
-      </div>
-
-      {cgPeek.peek && cgPeekRow && (
-        <CongressPeek
-          row={cgPeekRow} windowDays={60} top={cgPeek.peek.top} left={cgPeek.peek.left}
-          onMouseEnter={cgPeek.hold} onMouseLeave={cgPeek.leave}
-          onDrill={() => { cgPeek.close(); onNavigate?.("congress"); }}
-          onTrack={onTrack ? (t) => { cgPeek.close(); onTrack(t); } : undefined}
-          cik={watchedByTicker.get(cgPeekRow.ticker)} onOpen={(cik) => { cgPeek.close(); onCompany(cik); }}
-        />
-      )}
       {pk.peek && peekCompany && (
         <CompanyPeek
           company={peekCompany} summary={summaryMap.get(peekCompany.cik)}
-          filings30={cnt30.get(peekCompany.cik) ?? 0}
-          pending={false}
+          filings30={cnt30.get(peekCompany.cik) ?? 0} pending={false}
           top={pk.peek.top} left={pk.peek.left}
-          onOpen={openFromPeek} onMouseEnter={pk.hold} onMouseLeave={pk.leave}
+          onOpen={open} onMouseEnter={pk.hold} onMouseLeave={pk.leave}
         />
       )}
     </div>

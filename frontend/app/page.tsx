@@ -25,6 +25,8 @@ const CalendarView = dynamic(() => import("../views/CalendarView").then((m) => (
 const ManagersPage = dynamic(() => import("../views/ManagersPage").then((m) => ({ default: m.ManagersPage })), { ssr: false, loading: viewLoading });
 const IposPage = dynamic(() => import("../views/IposPage").then((m) => ({ default: m.IposPage })), { ssr: false, loading: viewLoading });
 const RedditPage = dynamic(() => import("../views/RedditPage").then((m) => ({ default: m.RedditPage })), { ssr: false, loading: viewLoading });
+const DiscoverPage = dynamic(() => import("../views/DiscoverPage").then((m) => ({ default: m.DiscoverPage })), { ssr: false, loading: viewLoading });
+const BoardsPage = dynamic(() => import("../views/BoardsPage").then((m) => ({ default: m.BoardsPage })), { ssr: false, loading: viewLoading });
 const CongressPage = dynamic(() => import("../views/CongressPage").then((m) => ({ default: m.CongressPage })), { ssr: false, loading: viewLoading });
 const CotPage = dynamic(() => import("../views/CotPage").then((m) => ({ default: m.CotPage })), { ssr: false, loading: viewLoading });
 const OptionsPage = dynamic(() => import("../views/OptionsPage").then((m) => ({ default: m.OptionsPage })), { ssr: false, loading: viewLoading });
@@ -43,6 +45,8 @@ const PRELOAD: Partial<Record<MainView, () => Promise<unknown>>> = {
   managers: () => import("../views/ManagersPage"),
   ipos: () => import("../views/IposPage"),
   reddit: () => import("../views/RedditPage"),
+  boards: () => import("../views/BoardsPage"),
+  discover: () => import("../views/DiscoverPage"),
   congress: () => import("../views/CongressPage"),
   cot: () => import("../views/CotPage"),
   options: () => import("../views/OptionsPage"),
@@ -84,23 +88,26 @@ export default function Page() {
   const [loading, setLoading]     = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [attempt, setAttempt]     = useState(0);       // bumps to retry the initial load
-  const [dockOpen, setDockOpen]   = useState(true);    // watchlist dock (panel / drawer)
+  const [dockPref, setDockPref]   = useState(true);    // watchlist dock (panel / drawer)
+  const [dockOnToday, setDockOnToday] = useState(false); // same, on the dashboard: its trend board already lists every company
+  const dockOpen = view === "overview" ? dockOnToday : dockPref;
   const watch = useWatchlist();
   const seen = useLastSeen();
   const toasts = useToasts();
 
   // Dock: open by default on wide viewports (remembered), closed on narrow ones.
   useEffect(() => {
-    if (isNarrow()) { setDockOpen(false); return; }
-    try { setDockOpen(localStorage.getItem(DOCK_KEY) !== "0"); } catch { /* ignore */ }
+    if (isNarrow()) { setDockPref(false); return; }
+    try { setDockPref(localStorage.getItem(DOCK_KEY) !== "0"); } catch { /* ignore */ }
   }, []);
   const toggleDock = useCallback(() => {
-    setDockOpen((v) => {
+    if (view === "overview") { setDockOnToday((v) => !v); return; }
+    setDockPref((v) => {
       const next = !v;
       if (!isNarrow()) { try { localStorage.setItem(DOCK_KEY, next ? "1" : "0"); } catch { /* ignore */ } }
       return next;
     });
-  }, []);
+  }, [view]);
 
   // Path routing (History API). On load: a legacy `#…` link is translated to its
   // clean path; an unknown path falls back to the dashboard (URL corrected in place).
@@ -157,7 +164,7 @@ export default function Page() {
 
   // Any route change closes the narrow-viewport drawer and repositions the page.
   useEffect(() => {
-    if (isNarrow()) setDockOpen(false);
+    if (isNarrow()) { setDockPref(false); setDockOnToday(false); }
     const el = document.querySelector<HTMLElement>(".page-scroll");
     if (!el) return;
     const saved = routeKey.startsWith("/company/") ? 0 : (scrollMemo.current.get(routeKey) ?? 0);
@@ -171,50 +178,60 @@ export default function Page() {
     let cancelled = false;
     setLoadError(null);
     Promise.all([
-      fetchCompanies(), fetchFilings(200),
-      fetchCompanyProfiles(), fetchCompanyThemes(), fetchEntities(),
-    ]).then(([cos, fils, profiles, themes, entities]) => {
+      fetchCompanies(), fetchCompanyProfiles(), fetchCompanyThemes(), fetchEntities(),
+    ]).then(([cos, profiles, themes, entities]) => {
       if (cancelled) return;
       loadProfiles(profiles, themes);
       loadEntities(entities);
       setCompanies(cos);
-      setFilings(fils);
-      setLoading(false);
+      setRefReady(true);
     }).catch((e: unknown) => {
       // Without this the splash spins forever on a network / Supabase outage.
       if (cancelled) return;
       setLoadError(e instanceof Error && e.message ? e.message : "Could not reach the data warehouse.");
     });
-    // Precomputed price summaries (one tiny row/company) power the watchlist
-    // last-close + day-change shown in the sidebar. Loaded separately so the
-    // first paint isn't blocked on it.
-    fetchCompanySummaries().then(setSummaries);
-    // News is loaded here (not just inside the News view) so the nav badge can
-    // count new headlines app-wide, and Realtime keeps it live in every view.
-    fetchNews().then(setNews);   // 300 most recent — the largest first-paint read, capped on purpose
     return () => { cancelled = true; };
   }, [attempt]);
 
+  // Filings, headlines and price summaries are read for watchlist companies only
+  // (Supabase's free plan allows 5 GB a month). Adding a company reads just that company;
+  // removing one reads nothing and hides its rows.
+  const watchKey = useMemo(() => watch.items.map((i) => i.cik).sort().join(), [watch.items]);
+  const watchSet = useMemo(() => new Set(watchKey ? watchKey.split(",") : []), [watchKey]);
+  const loadedCiks = useRef(new Set<string>());
+  const [refReady, setRefReady] = useState(false);
+  useEffect(() => {
+    if (!refReady || !watch.hydrated) return;
+    if (watch.seedIfEmpty(companies.map((c) => ({ cik: c.cik, ticker: c.ticker ?? "?", name: c.name ?? c.cik })))) return;
+    const fresh = [...watchSet].filter((c) => !loadedCiks.current.has(c));
+    if (!fresh.length) { setLoading(false); return; }
+    fresh.forEach((c) => loadedCiks.current.add(c));
+    fetchFilings(fresh, 200).then((f) => {
+      setFilings((p) => [...p, ...f].sort((a, b) => (b.filed_at ?? "").localeCompare(a.filed_at ?? "")));
+      setLoading(false);
+    });
+    fetchCompanySummaries(fresh).then((s) => setSummaries((p) => [...p, ...s]));
+    fetchNews(fresh).then((n) => setNews((p) => [...p, ...n]
+      .sort((a, b) => (b.published_at ?? "").localeCompare(a.published_at ?? ""))));
+  }, [refReady, watch.hydrated, watch.seedIfEmpty, watchSet, companies]);  // eslint-disable-line react-hooks/exhaustive-deps
+
   // Realtime subscriptions — new filings + headlines stream in live.
-  useEffect(() => subscribeFilings((f) => setFilings((p) => [f, ...p].slice(0, 200))), []);
-  useEffect(() => subscribeNews((n) => setNews((p) => {
+  useEffect(() => subscribeFilings([...watchSet], (f) => setFilings((p) =>
+    p.some((x) => x.accession_number === f.accession_number) ? p : [f, ...p])), [watchSet]);
+  useEffect(() => subscribeNews([...watchSet], (n) => setNews((p) => {
     const k = (x: NewsItem) => `${x.cik}:${x.guid}`;
     if (p.some((x) => k(x) === k(n))) return p;
     return [n, ...p]
       .sort((a, b) => (b.published_at ?? "").localeCompare(a.published_at ?? ""))
-      .slice(0, 300);
-  })), []);
+      .slice(0, 500);
+  })), [watchSet]);
+  const myFilings = useMemo(() => filings.filter((f) => watchSet.has(f.cik)), [filings, watchSet]);
+  const myNews = useMemo(() => news.filter((n) => watchSet.has(n.cik)), [news, watchSet]);
 
   // Bundled SEC index (~707 KB) for universal company search. Deferred until the
   // Search view is first opened — most sessions never search, so this keeps it off
   // the initial load. loadSecIndex caches internally, so re-opens are instant.
   useEffect(() => { if (view === "search") loadSecIndex().then(setSecIndex); }, [view]);
-
-  // First-ever visit: seed the personal watchlist from the ingested companies.
-  useEffect(() => {
-    if (loading) return;
-    watch.seedIfEmpty(companies.map((c) => ({ cik: c.cik, ticker: c.ticker ?? "?", name: c.name ?? c.cik })));
-  }, [loading, companies, watch.seedIfEmpty]);  // eslint-disable-line react-hooks/exhaustive-deps
 
   // pushState + a synthetic popstate so the single `read()` above stays the one
   // place that turns a URL into state.
@@ -264,7 +281,7 @@ export default function Page() {
       toasts.push(
         ingested
           ? `${c.ticker} added to your watchlist`
-          : `${c.ticker} added — its data arrives after the next pipeline run (≈10 min)`,
+          : `${c.ticker} added — its data arrives after the next pipeline run (usually within a few hours)`,
         { tone: "success", action: open ? undefined : { label: "Open", onClick: () => openCompany(c.cik) } },
       );
     }
@@ -325,14 +342,14 @@ export default function Page() {
 
   // New filings since the user's previous visit (drives the Feed nav badge).
   const newFilings = useMemo(
-    () => filings.filter((f) => seen.isNew(f.filed_at)).length,
-    [filings, seen],
+    () => myFilings.filter((f) => seen.isNew(f.filed_at)).length,
+    [myFilings, seen],
   );
 
   // New headlines since the user's previous visit (drives the News nav badge).
   const newNews = useMemo(
-    () => news.filter((n) => seen.isNew(n.published_at)).length,
-    [news, seen],
+    () => myNews.filter((n) => seen.isNew(n.published_at)).length,
+    [myNews, seen],
   );
 
   if (loading) {
@@ -359,7 +376,7 @@ export default function Page() {
       <NavBar
         view={view} watched={watchedCiks} onSelect={handleAdd}
         onNavigate={goView} onPreload={preloadView}
-        onCompany={openCompany} filings={filings} news={news} isNew={seen.isNew}
+        onCompany={openCompany} filings={myFilings} news={myNews} isNew={seen.isNew}
         newFilings={newFilings} newNews={newNews}
         watchCount={watchCompanies.length}
         dockOpen={dockOpen} onToggleDock={toggleDock}
@@ -372,8 +389,8 @@ export default function Page() {
           <div key={view + (activeCik ?? "")} className="page-content">
             {view === "overview" && (
               <OverviewPage
-                companies={watchCompanies} filings={filings} onCompany={openCompany} isNew={seen.isNew}
-                newFilings={newFilings} newNews={newNews} onNavigate={goView} onTrack={handleTrack}
+                companies={watchCompanies} filings={myFilings} news={myNews}
+                onCompany={openCompany} isNew={seen.isNew} onNavigate={goView}
               />
             )}
             {view === "search" && (
@@ -383,10 +400,10 @@ export default function Page() {
               />
             )}
             {view === "feed" && (
-              <FeedPage filings={filings} onCompany={openCompany} />
+              <FeedPage filings={myFilings} companies={watchCompanies} onCompany={openCompany} />
             )}
             {view === "news" && (
-              <NewsPage news={news} onCompany={openCompany} />
+              <NewsPage news={myNews} onCompany={openCompany} />
             )}
             {view === "calendar" && (
               <CalendarView companies={watchCompanies} onCompany={openCompany} />
@@ -395,6 +412,8 @@ export default function Page() {
               <ManagersPage companies={watchCompanies} onCompany={openCompany} />
             )}
             {view === "ipos" && <IposPage />}
+            {view === "boards" && <BoardsPage />}
+            {view === "discover" && <DiscoverPage companies={watchCompanies} onTrack={handleTrack} />}
             {view === "reddit" && (
               <RedditPage companies={watchCompanies} onCompany={openCompany} />
             )}
@@ -417,7 +436,7 @@ export default function Page() {
         </div>
       </main>
       <WatchlistDock
-        companies={watchCompanies} filings={filings}
+        companies={watchCompanies} filings={myFilings}
         activeCik={activeCik} view={view}
         ingestedCiks={ingestedCiks} prices={priceMap}
         onCompany={(cik, tab) => openCompany(cik, tab)}

@@ -11,7 +11,7 @@ export function NameContext({ name }: { name: string | null | undefined }) {
   return (
     <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
       {name}
-      <InfoTip def={`${e.label}. ${e.note}`} />
+      <InfoTip def={`${e.label}. ${e.note} (Background written for Summa, not taken from a filing.)`} />
     </span>
   );
 }

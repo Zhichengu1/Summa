@@ -1,85 +1,42 @@
 "use client";
-// News tab — the company's complete recent headline feed (up to ~100, the full
-// window Google News RSS returns), from the shared CompanyAux bundle. Same card
-// styling as the global News view; searchable within the company.
+// News tab — the company's recent headlines as a dense wire, important ones first by default.
 import { useMemo, useState } from "react";
 
+import { NewsTable } from "../../components/NewsTable";
+import { Panel } from "../../components/Panel";
 import { SearchField } from "../../components/SearchField";
-import { safeHref } from "../../lib/utils/url";
-import { fmtDate, elapsed } from "../../lib/utils/format";
+import { TabSkeleton } from "../../components/Skeletons";
+import { uniqueStories } from "../../lib/domain/headlines";
+import { isVetted } from "../../lib/domain/sources";
+import { SourceNote } from "../../components/SourceNote";
 import type { CompanyAux } from "./companyAux";
 
-const IMPORTANT_MIN = 4;  // "important" = Minor+ catalyst tier (below is generic/latest)
+const IMPORTANT_MIN = 4;  // a real catalyst topic; below this is generic coverage
 
 export function NewsTab({ aux, ticker }: { aux: CompanyAux; ticker: string }) {
-  const { news, loading } = aux;
   const [q, setQ] = useState("");
   const [importantOnly, setImportantOnly] = useState(true);
+  const [vettedOnly, setVettedOnly] = useState(true);
+  const stories = useMemo(() => uniqueStories(vettedOnly ? aux.news.filter(isVetted) : aux.news), [aux.news, vettedOnly]);
+  const shown = useMemo(() => {
+    const t = q.trim().toLowerCase();
+    return stories.filter((n) => (!importantOnly || (n.importance ?? 0) >= IMPORTANT_MIN)
+      && (!t || `${n.title} ${n.source} ${n.category}`.toLowerCase().includes(t)));
+  }, [stories, q, importantOnly]);
 
-  const displayed = useMemo(() => {
-    let r = news;
-    if (importantOnly) r = r.filter((n) => (n.importance ?? 0) >= IMPORTANT_MIN);
-    if (q.trim()) {
-      const t = q.toLowerCase();
-      r = r.filter((n) =>
-        (n.title ?? "").toLowerCase().includes(t) ||
-        (n.source ?? "").toLowerCase().includes(t),
-      );
-    }
-    return r;
-  }, [news, q, importantOnly]);
-
-  if (loading) return (
-    <div className="skeleton-block">
-      <div className="skeleton" style={{ height: 36, borderRadius: 4 }} />
-      {[0, 1, 2, 3, 4, 5].map((i) => <div key={i} className="skeleton" style={{ height: 46, borderRadius: 4, opacity: 0.8 - i * 0.1 }} />)}
-    </div>
-  );
-  if (!news.length) return <div className="empty-note">No news found for {ticker}.</div>;
-
+  if (aux.loading) return <TabSkeleton />;
   return (
     <div>
       <div className="toggle-row">
-        <button
-          className={`chip${importantOnly ? " active" : ""}`}
-          title="Show only trader-important headlines (earnings, M&A, analyst, FDA, legal…)"
-          onClick={() => setImportantOnly((v) => !v)}
-        >Important only</button>
         <SearchField value={q} onChange={setQ} placeholder={`Search ${ticker} news…`} width={220} />
-        <span className="dimmed" style={{ fontSize: 11 }}>{displayed.length} of {news.length} headlines</span>
+        <button className={`chip${importantOnly ? " active" : ""}`} aria-pressed={importantOnly} title="Earnings, deals, analyst, regulatory and legal headlines" onClick={() => setImportantOnly((v) => !v)}>Important only</button>
+        <button className={`chip${vettedOnly ? " active" : ""}`} aria-pressed={vettedOnly} title="Hide publishers outside Summa's recognized list" onClick={() => setVettedOnly((v) => !v)}>Recognized publishers</button>
       </div>
-
-      <div className="news-feed" style={{ maxWidth: "100%" }}>
-        {displayed.map((n) => {
-          const href = safeHref(n.link);
-          const title = n.title ?? "(untitled)";
-          return (
-            <article key={`${n.cik}:${n.guid}`} className="news-card">
-              <div className="news-body">
-                {n.category && n.category !== "News" && (n.importance ?? 0) > 0 && (
-                  <div className="news-tags">
-                    <span className="news-cat">{n.category}</span>
-                  </div>
-                )}
-                {href ? (
-                  <a className="news-title" href={href} target="_blank" rel="noopener noreferrer">{title}</a>
-                ) : (
-                  <span className="news-title">{title}</span>
-                )}
-                {n.summary && <p className="news-summary">{n.summary}</p>}
-                <div className="news-meta">
-                  {n.source && <><span className="news-src">{n.source}</span><span className="news-sep">·</span></>}
-                  <span className="news-time" title={fmtDate(n.published_at)}>
-                    {elapsed(n.published_at) || fmtDate(n.published_at)}
-                  </span>
-                  {href && <a className="news-open" href={href} target="_blank" rel="noopener noreferrer" title="Open article">↗</a>}
-                </div>
-              </div>
-            </article>
-          );
-        })}
-        {displayed.length === 0 && <div className="empty-note">No headlines match “{q}”.</div>}
-      </div>
+      <Panel title={`${ticker} headlines`} count={shown.length} flush source={<SourceNote of={["news"]} calc="Topic labels are assigned by Summa from keywords" />}>
+        {shown.length === 0
+          ? <div className="panel-empty">{aux.news.length === 0 ? `No news found for ${ticker}.` : "No headlines match. Turn off Important only or Recognized publishers to see more."}</div>
+          : <NewsTable items={shown} />}
+      </Panel>
     </div>
   );
 }

@@ -5,6 +5,7 @@
 // one card per IPO. The default view FOCUSES on the notable deals: ranked by capital
 // raised (gross proceeds — the standard "hot IPO" signal), with SPACs/blank-check
 // shells and micro/penny offerings hidden unless the user opts to show everything.
+import { SourceNote } from "../components/SourceNote";
 import { useEffect, useMemo, useState } from "react";
 
 import { DataTable, type Column } from "../components/DataTable";
@@ -237,6 +238,7 @@ export function IposPage() {
           {focus && hidden > 0 ? ` · ${hidden} SPAC/micro filtered` : ""} · live from SEC EDGAR
         </div>
       </div>
+      <SourceNote of={["ipos"]} />
       <div className="toggle-row">
         <SearchField value={q} onChange={setQ} placeholder="Search company or ticker…" width={220} />
         {STATUS_TABS.map((t) => (

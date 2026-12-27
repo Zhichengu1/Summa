@@ -13,7 +13,7 @@ export function pivotStatement(
   statement: StatementKind,
   periodType: PeriodType,
 ): StatementMatrix {
-  const subset = facts.filter((f) => f.statement === statement && f.period_type === periodType);
+  const subset = facts.filter((f) => f.statement === statement && f.period_type === periodType && !f.concept.startsWith("summa_"));
   const periods = Array.from(new Set(subset.map((f) => f.period_end)))
     .sort((a, b) => b.localeCompare(a));
 
@@ -56,14 +56,18 @@ export type Point = { period: string; value: number };
 // `us-gaap_LiabilitiesAndStockholdersEquity` (the grand total), and
 // /LongTermDebt/ matches both the noncurrent and current portions.
 
+/** `exact` is true only for the metric's own GAAP tag, not a look-alike sharing its normalized name. */
+export type Metric = ((f: FinancialFact) => boolean) & { exact?: (f: FinancialFact) => boolean };
+
 export function isMetric(
   stds: string | string[],
   conceptPattern: RegExp,
-): (f: FinancialFact) => boolean {
+): Metric & Required<Pick<Metric, "exact">> {
   const set = new Set(Array.isArray(stds) ? stds : [stds]);
-  return (f) =>
-    (f.standard_concept != null && set.has(f.standard_concept)) ||
-    conceptPattern.test(f.concept);
+  return Object.assign(
+    (f: FinancialFact) => (f.standard_concept != null && set.has(f.standard_concept)) || conceptPattern.test(f.concept),
+    { exact: (f: FinancialFact) => conceptPattern.test(f.concept) },
+  );
 }
 
 export const isStd = (s: string) => (f: FinancialFact) => f.standard_concept === s;
@@ -76,7 +80,7 @@ export const METRICS = {
   rAndD:            isMetric(["ResearchAndDevelopmentExpenses"], /^us-gaap_ResearchAndDevelopmentExpense(ExcludingAcquiredInProcessCost)?$/),
   sgAndA:           isMetric(["SellingGeneralAndAdminExpenses", "GeneralAndAdminExpenses"], /^us-gaap_(SellingGeneralAndAdministrativeExpense|GeneralAndAdministrativeExpense|SellingAndMarketingExpense)$/),
   operatingIncome:  isMetric(["OperatingIncome"],    /^us-gaap_OperatingIncomeLoss$/),
-  netIncome:        isMetric(["NetIncome"],          /^us-gaap_(NetIncomeLoss|ProfitLoss)$/),
+  netIncome:        isMetric(["NetIncome"],          /^us-gaap_NetIncomeLoss$/),
   epsDiluted:       isMetric(["EarningsPerShareDiluted"], /^us-gaap_(EarningsPerShareDiluted|IncomeLossFromContinuingOperationsPerDilutedShare)$/),
   epsBasic:         isMetric(["EarningsPerShareBasic"],   /^us-gaap_EarningsPerShareBasic$/),
   sharesOutstanding:isMetric(["SharesFullyDilutedAverage"], /^us-gaap_WeightedAverageNumberOfDilutedSharesOutstanding$/),
@@ -94,25 +98,51 @@ export const METRICS = {
   currentLiabilities: isMetric(["CurrentLiabilitiesTotal"], /^us-gaap_LiabilitiesCurrent$/),
 
   // Cash flow
-  operatingCF:      isMetric(["NetCashFromOperatingActivities"], /^us-gaap_NetCashProvidedByUsedInOperatingActivities(ContinuingOperations)?$/),
+  // By raw concept only: the normalized names also cover working-capital changes and
+  // unpaid capex, which are not the totals.
+  operatingCF:      isMetric([], /^us-gaap_NetCashProvidedByUsedInOperatingActivities(ContinuingOperations)?$/),
   investingCF:      isMetric(["NetCashFromInvestingActivities"], /^us-gaap_NetCashProvidedByUsedInInvestingActivities(ContinuingOperations)?$/),
   financingCF:      isMetric(["NetCashFromFinancingActivities"], /^us-gaap_NetCashProvidedByUsedInFinancingActivities(ContinuingOperations)?$/),
-  capex:            isMetric(["CapitalExpenses"],         /^us-gaap_PaymentsToAcquirePropertyPlantAndEquipment$/),
+  capex:            isMetric([],         /^us-gaap_PaymentsToAcquire(PropertyPlantAndEquipment|ProductiveAssets|OtherPropertyPlantAndEquipment)$|_(PaymentsToAcquire|PurchasesOf|PurchaseOf|PaymentsFor)Propert\w*Equipment\w*$/),
   depreciation:     isMetric(["DepreciationExpense"],     /^us-gaap_DepreciationDepletionAndAmortization$/),
 } as const;
 
-/** Time series (ascending) for the first concept matching `match`. */
+/**
+ * Total revenue by period. Filers tag parts of revenue (products, premiums) beside the
+ * total and change the total's tag between years, so take the largest line per period.
+ */
+export function totalRevenueFacts(facts: FinancialFact[]): Map<string, FinancialFact> {
+  const best = new Map<string, FinancialFact>();
+  for (const f of facts) {
+    if (f.statement !== "income" || f.value == null || !METRICS.revenue(f)) continue;
+    const key = `${f.period_type}|${f.period_end}`, cur = best.get(key);
+    if (!cur || f.value > cur.value!) best.set(key, f);
+  }
+  return best;
+}
+
+/** Time series (ascending) for the best-covered concept matching `match`. */
 export function seriesFor(
   facts: FinancialFact[],
   statement: StatementKind,
   periodType: PeriodType,
-  match: (f: FinancialFact) => boolean,
+  match: Metric,
 ): Point[] {
+  if (match === METRICS.revenue && statement === "income") {
+    return Array.from(totalRevenueFacts(facts).values())
+      .filter((f) => f.period_type === periodType)
+      .map((f) => ({ period: f.period_end, value: f.value as number }))
+      .sort((a, b) => a.period.localeCompare(b.period));
+  }
   const subset = facts.filter(
     (f) => f.statement === statement && f.period_type === periodType && f.value != null && match(f),
   );
+  // Normalized names are loose ("NetIncome" also covers income before tax), so the real tag
+  // wins whenever it reaches the newest period.
+  const newest = subset.reduce((a, f) => (f.period_end > a ? f.period_end : a), "");
+  const real = subset.filter((f) => match.exact?.(f));
   const byConcept = new Map<string, Point[]>();
-  for (const f of subset) {
+  for (const f of real.some((x) => x.period_end === newest) ? real : subset) {
     const arr = byConcept.get(f.concept) ?? [];
     arr.push({ period: f.period_end, value: f.value as number });
     byConcept.set(f.concept, arr);
@@ -147,109 +177,42 @@ export function topSeriesFor(
     .map((arr) => arr.sort((a, b) => a.period.localeCompare(b.period)));
 }
 
-export type Period = { period: string; value: number };
+// The warehouse's "quarterly" income and cash-flow rows are the 10-Q's fiscal
+// YEAR-TO-DATE figures, and there is no Q4 row (that quarter only appears in the 10-K).
+// So the year-ago period must be found by DATE, never by counting rows back, and
+// consecutive quarterly values are not comparable with each other.
+const DAY_MS = 86_400_000;
+
+/** The point one year before `points[i]` (±20 days, for 52/53-week fiscal years). */
+export function yearAgo(points: Point[], i = points.length - 1): Point | null {
+  const cur = points[i];
+  if (!cur) return null;
+  const target = new Date(cur.period).getTime() - 365 * DAY_MS;
+  return points.find((p) => Math.abs(new Date(p.period).getTime() - target) <= 20 * DAY_MS) ?? null;
+}
 
 /** Year-over-year growth series aligned to a value series. */
-export function yoyGrowth(points: Point[], lag = 1): (number | null)[] {
+export function yoyGrowth(points: Point[]): (number | null)[] {
   return points.map((p, i) => {
-    const prev = points[i - lag];
+    const prev = yearAgo(points, i);
     if (!prev || prev.value === 0) return null;
     return ((p.value - prev.value) / Math.abs(prev.value)) * 100;
   });
 }
 
-/** Quarter-over-quarter growth. */
-export function qoqGrowth(points: Point[]): (number | null)[] {
-  return points.map((p, i) => {
-    const prev = points[i - 1];
-    if (!prev || prev.value === 0) return null;
-    return ((p.value - prev.value) / Math.abs(prev.value)) * 100;
-  });
-}
+/** Latest year-over-year growth, or null without a year-ago period. */
+export const latestYoY = (points: Point[]): number | null => yoyGrowth(points).at(-1) ?? null;
 
-export type Kpi = { label: string; value: number | null; fmt: "usd" | "pct" | "num"; qoq: number | null; yoy: number | null };
-
-function pctChange(a: number | null | undefined, b: number | null | undefined): number | null {
-  if (a == null || b == null || b === 0) return null;
-  return ((a - b) / Math.abs(b)) * 100;
-}
-
-/** Headline KPI tiles for the Fundamentals top strip. */
-export function deriveKpis(facts: FinancialFact[], periodType: PeriodType): Kpi[] {
-  const lag = periodType === "quarterly" ? 4 : 1;
-
-  const rev  = seriesFor(facts, "income",  periodType, METRICS.revenue);
-  const gp   = seriesFor(facts, "income",  periodType, METRICS.grossProfit);
-  const oi   = seriesFor(facts, "income",  periodType, METRICS.operatingIncome);
-  const ni   = seriesFor(facts, "income",  periodType, METRICS.netIncome);
-  const eps  = seriesFor(facts, "income",  periodType, METRICS.epsDiluted);
-  const cash = seriesFor(facts, "balance", periodType, METRICS.cash);
-
-  const last = (p: Point[]) => (p.length ? p[p.length - 1].value : null);
-  const back = (p: Point[], n: number) => (p.length > n ? p[p.length - 1 - n].value : null);
-
-  const grossMargin = (() => {
-    const r = last(rev), g = last(gp);
-    return r && g != null ? (g / r) * 100 : null;
-  })();
-  const grossMarginPrev = (() => {
-    const r = back(rev, 1), g = back(gp, 1);
-    return r && g != null ? (g / r) * 100 : null;
-  })();
-  const opMargin = (() => {
-    const r = last(rev), o = last(oi);
-    return r && o != null ? (o / r) * 100 : null;
-  })();
-  const opMarginPrev = (() => {
-    const r = back(rev, 1), o = back(oi, 1);
-    return r && o != null ? (o / r) * 100 : null;
-  })();
-  const netMargin = (() => {
-    const r = last(rev), n = last(ni);
-    return r && n != null ? (n / r) * 100 : null;
-  })();
-  const netMarginPrev = (() => {
-    const r = back(rev, 1), n = back(ni, 1);
-    return r && n != null ? (n / r) * 100 : null;
-  })();
-
-  const kpis: Kpi[] = [];
-
-  if (last(rev) != null) kpis.push({
-    label: "Revenue", value: last(rev), fmt: "usd",
-    qoq: pctChange(last(rev), back(rev, 1)),
-    yoy: pctChange(last(rev), back(rev, lag)),
-  });
-
-  if (grossMargin != null) kpis.push({
-    label: "Gross Margin", value: grossMargin, fmt: "pct",
-    qoq: grossMargin != null && grossMarginPrev != null ? grossMargin - grossMarginPrev : null,
-    yoy: null,
-  });
-
-  if (opMargin != null) kpis.push({
-    label: "Op. Margin", value: opMargin, fmt: "pct",
-    qoq: opMargin != null && opMarginPrev != null ? opMargin - opMarginPrev : null,
-    yoy: null,
-  });
-
-  if (netMargin != null) kpis.push({
-    label: "Net Margin", value: netMargin, fmt: "pct",
-    qoq: netMargin != null && netMarginPrev != null ? netMargin - netMarginPrev : null,
-    yoy: null,
-  });
-
-  if (last(eps) != null) kpis.push({
-    label: "Diluted EPS", value: last(eps), fmt: "num",
-    qoq: pctChange(last(eps), back(eps, 1)),
-    yoy: pctChange(last(eps), back(eps, lag)),
-  });
-
-  if (last(cash) != null) kpis.push({
-    label: "Cash", value: last(cash), fmt: "usd",
-    qoq: pctChange(last(cash), back(cash, 1)),
-    yoy: pctChange(last(cash), back(cash, lag)),
-  });
-
-  return kpis;
+/**
+ * Trailing twelve months of an income line: last fiscal year + this year-to-date
+ * − the same year-to-date a year ago. Just the fiscal year when nothing newer exists.
+ */
+export function trailing12m(facts: FinancialFact[], match: (f: FinancialFact) => boolean): number | null {
+  const fy = seriesFor(facts, "income", "annual", match).at(-1);
+  if (!fy) return null;
+  const ytd = seriesFor(facts, "income", "quarterly", match);
+  const cur = ytd.at(-1);
+  if (!cur || cur.period <= fy.period) return fy.value;
+  const prior = yearAgo(ytd);
+  return prior ? fy.value + cur.value - prior.value : null;
 }

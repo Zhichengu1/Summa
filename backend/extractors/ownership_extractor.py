@@ -1,116 +1,94 @@
-"""Beneficial ownership (SC 13D/13G) and proposed sales (Form 144).
+"""Large stakes (Schedules 13D/13G) and planned insider sales (Form 144).
 
 → `beneficial_ownership` and `proposed_sales` tables.
 
-SC 13D/13G: filed by large holders (≥5%) of the subject company.
-            13D = activist intent; 13G = passive large holder.
-Form 144:   proposed insider sales filed before the trade.
+13D/13G:  filed by holders of 5% or more. 13D = may seek influence; 13G = passive.
+Form 144: an insider's notice of a planned sale, filed before the trade.
+
+Both are read from the filing itself (`filing_xml`). A company's EDGAR index also lists
+stakes IT holds in others, so filings about another company are skipped.
 """
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import db
 from edgar_cache import get_company
+from extractors.filing_xml import parse_form144, parse_schedule13
 
 logger = logging.getLogger(__name__)
 
-_BENEFICIAL_FORMS = ["SC 13D", "SC 13G", "SC 13D/A", "SC 13G/A"]
+# Amendments come back with the base form. The SEC renamed "SC 13x" to "SCHEDULE 13x" in
+# December 2024; both are needed for a full history.
+_BENEFICIAL_FORMS = ["SCHEDULE 13D", "SCHEDULE 13G", "SC 13D", "SC 13G"]
+_LOOKBACK = 20
 
 
-def _iso(f: Any) -> str | None:
-    d = getattr(f, "filing_date", None)
-    return f"{d}T16:00:00+00:00" if d else None
+def ingest_ownership(cik: str, ticker: str, *, accessions: dict[str, set[str]] | None = None) -> int:
+    """Ingest 13D/13G and Form 144 filings for one company.
+
+    Filings already stored are not read again, unless `accessions` ({table: set}) names
+    exactly which ones to (re)read, as the repair tool does.
+    """
+    stakes = _ingest(
+        cik, ticker, "beneficial_ownership", _BENEFICIAL_FORMS, _stake_row,
+        only=(accessions or {}).get("beneficial_ownership"), repair=accessions is not None,
+    )
+    sales = _ingest(
+        cik, ticker, "proposed_sales", ["144"], _sale_row,
+        only=(accessions or {}).get("proposed_sales"), repair=accessions is not None,
+    )
+    return stakes + sales
 
 
-def _safe_str(v: Any) -> str | None:
-    if v is None:
-        return None
-    s = str(v).strip()
-    return s or None
+def _stake_row(f: Any) -> dict[str, Any]:
+    parsed = parse_schedule13(f.full_text_submission())
+    activist = "13D" in f.form.upper()
+    return {
+        **parsed, "schedule": "SC 13D" if activist else "SC 13G",
+        "is_activist": activist, "purpose_excerpt": None,
+    }
 
 
-def ingest_ownership(cik: str, ticker: str) -> int:
-    """Ingest SC 13D/13G and Form 144 filings for one company."""
+def _sale_row(f: Any) -> dict[str, Any]:
+    return parse_form144(f.xml())
+
+
+def _ingest(
+    cik: str, ticker: str, table: str, forms: list[str],
+    read: Callable[[Any], dict[str, Any]], *, only: set[str] | None, repair: bool,
+) -> int:
+    if repair and not only:
+        return 0
+    known = set() if repair else db.fetch_accessions(table, cik)
     company = get_company(cik)
-    total = 0
-    total += _ingest_beneficial(company, cik, ticker)
-    total += _ingest_proposed_sales(company, cik, ticker)
-    return total
-
-
-def _ingest_beneficial(company: Any, cik: str, ticker: str) -> int:
     rows: list[dict[str, Any]] = []
-    for form in _BENEFICIAL_FORMS:
+    other_company: list[str] = []
+    for form in forms:
         try:
-            filings = company.get_filings(form=form).head(20)
+            filings = company.get_filings(form=form)
+            filings = [f for f in filings if f.accession_no in only] if only else filings.head(_LOOKBACK)
         except Exception:
+            logger.exception("  get_filings(%s) failed for %s", form, ticker)
             continue
         for f in filings:
-            accession_no = _safe_str(getattr(f, "accession_no", None))
-            if not accession_no:
+            if f.accession_no in known:
                 continue
-            is_activist = "13D" in form.upper()
-            # 'company' on the filing object is the filer (the large holder)
-            filer_name = _safe_str(
-                getattr(f, "company", None)
-                or getattr(f, "filer_name", None)
-                or getattr(f, "entity_name", None)
-            )
-            schedule = form.replace("/A", "").strip()
+            try:
+                parsed = read(f)
+            except Exception:
+                logger.exception("  %s parse error for %s accession %s", form, ticker, f.accession_no)
+                continue
+            if parsed.pop("issuer_cik") != int(cik):
+                other_company.append(f.accession_no)
+                continue
             rows.append({
-                "cik": cik, "ticker": ticker,
-                "accession_number": accession_no,
-                "filer_name": filer_name,
-                "schedule": schedule,
-                "is_activist": is_activist,
-                "pct_of_class": None,   # Phase 2: parse from document
-                "shares": None,
-                "purpose_excerpt": None,
-                "filed_at": _iso(f),
+                "cik": cik, "ticker": ticker, "accession_number": f.accession_no,
+                "filed_at": f"{f.filing_date}T16:00:00+00:00", **parsed,
             })
-
-    if not rows:
-        return 0
-    written = db.upsert_many(
-        "beneficial_ownership", rows, on_conflict="accession_number"
-    )
-    logger.info("  %s 13D/13G: %d filings", ticker, written)
-    return written
-
-
-def _ingest_proposed_sales(company: Any, cik: str, ticker: str) -> int:
-    rows: list[dict[str, Any]] = []
-    try:
-        filings = company.get_filings(form="144").head(20)
-    except Exception:
-        logger.exception("  get_filings(144) failed for %s", ticker)
-        return 0
-
-    for f in filings:
-        accession_no = _safe_str(getattr(f, "accession_no", None))
-        if not accession_no:
-            continue
-        seller_name = _safe_str(
-            getattr(f, "company", None)
-            or getattr(f, "filer_name", None)
-            or getattr(f, "entity_name", None)
-        )
-        rows.append({
-            "cik": cik, "ticker": ticker,
-            "accession_number": accession_no,
-            "seller_name": seller_name,
-            "relationship": None,   # Phase 2: parse from document
-            "shares": None,
-            "approx_value": None,
-            "approx_date": None,
-            "filed_at": _iso(f),
-        })
-
-    if not rows:
-        return 0
-    written = db.upsert_many(
-        "proposed_sales", rows, on_conflict="accession_number"
-    )
-    logger.info("  %s Form 144: %d proposed sales", ticker, written)
+    written = db.upsert_many(table, rows, on_conflict="accession_number")
+    if repair:
+        db.delete_filing_rows(table, cik, other_company)
+    logger.info("  %s %s: %d new, %d about other companies skipped", ticker, table, written, len(other_company))
     return written

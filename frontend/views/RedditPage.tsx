@@ -1,8 +1,8 @@
 "use client";
 // Reddit Buzz — the daily most-discussed-stocks leaderboard from the big
 // investing subreddits (reddit_trends: ApeWisdom ranks + Tradestie WSB
-// sentiment, one snapshot per UTC day, ~30-day window). GLOBAL market chatter,
-// not watchlist-scoped — watchlist tickers get a star and click through to their
+// sentiment, one snapshot per UTC day, ~30-day window). Watchlist stocks
+// only; ranks are still positions among all stocks. Rows click through to the
 // company page. A day-chip row flips between stored snapshots, and each ticker
 // gets a mentions sparkline across the fetched window so a one-day spike reads
 // differently from sustained chatter. Rows carry the ingest's persisted price
@@ -11,6 +11,7 @@
 // After the close the dip watch rewrites the day's prices with closing values
 // and flags names that closed down hard (dip_rule) — marked inline and
 // filterable via "Dips".
+import { SourceNote } from "../components/SourceNote";
 import { useEffect, useMemo, useState } from "react";
 
 import { DataTable, type Column } from "../components/DataTable";
@@ -18,6 +19,7 @@ import { Icon } from "../components/Icon";
 import { SearchField } from "../components/SearchField";
 import { ViewSkeleton } from "../components/Skeletons";
 import { Sparkline } from "../components/charts/Sparkline";
+import { watchTickers } from "../lib/utils/tickers";
 import { fetchRedditTrends } from "../lib/data/data";
 import { fmtNum, fmtDate } from "../lib/utils/format";
 import type { Company, RedditTrend } from "../lib/types";
@@ -77,14 +79,17 @@ export function RedditPage({ companies, onCompany }: {
   const [rows, setRows] = useState<RedditTrend[]>([]);
   const [loading, setLoading] = useState(true);
   const [day, setDay] = useState<string | null>(null);   // null → latest
-  const [watchOnly, setWatchOnly] = useState(false);
   const [valueOnly, setValueOnly] = useState(false);
   const [dipsOnly, setDipsOnly] = useState(false);
   const [q, setQ] = useState("");
 
+  const tickerKey = useMemo(() => watchTickers(companies).join(), [companies]);
   useEffect(() => {
-    fetchRedditTrends().then((r) => { setRows(r); setLoading(false); });
-  }, []);
+    let live = true;
+    fetchRedditTrends(tickerKey ? tickerKey.split(",") : [])
+      .then((r) => { if (live) { setRows(r); setLoading(false); } });
+    return () => { live = false; };
+  }, [tickerKey]);
 
   // Watchlist ticker → cik, for stars + click-through to the company page.
   const watchByTicker = useMemo(() => {
@@ -120,7 +125,6 @@ export function RedditPage({ companies, onCompany }: {
 
   const displayed = useMemo(() => {
     let r = rows.filter((x) => x.trend_date === activeDay);
-    if (watchOnly) r = r.filter((x) => watchByTicker.has(x.ticker));
     if (valueOnly) r = r.filter(isValuePick);
     if (dipsOnly) r = r.filter((x) => !!x.dip_rule);
     if (q.trim()) {
@@ -130,7 +134,7 @@ export function RedditPage({ companies, onCompany }: {
         || (x.industry ?? "").toLowerCase().includes(n) || (x.sector ?? "").toLowerCase().includes(n));
     }
     return r;
-  }, [rows, activeDay, watchOnly, valueOnly, dipsOnly, watchByTicker, q]);
+  }, [rows, activeDay, valueOnly, dipsOnly, q]);
   const dipCount = useMemo(
     () => rows.filter((x) => x.trend_date === activeDay && x.dip_rule).length,
     [rows, activeDay],
@@ -225,11 +229,12 @@ export function RedditPage({ companies, onCompany }: {
       <div className="page-head">
         <h1 className="page-title">Reddit Buzz</h1>
         <div className="page-sub">
-          Most-discussed tickers across r/wallstreetbets, r/stocks, r/investing &amp; co ·
+          Your watchlist stocks among the most discussed across r/wallstreetbets, r/stocks, r/investing &amp; co ·
           daily snapshot {activeDay ? `for ${fmtDate(activeDay, { utc: true })}` : ""} ·
           chatter is sentiment, not signal
         </div>
       </div>
+      <SourceNote of={["reddit", "wsbMood", "prices"]} asOf={activeDay} />
       <div className="toggle-row">
         <SearchField value={q} onChange={setQ} placeholder="Search ticker or company…" width={220} />
         {days.slice(0, 7).map((d) => (
@@ -238,10 +243,6 @@ export function RedditPage({ companies, onCompany }: {
           </button>
         ))}
         <span style={{ width: 1, alignSelf: "stretch", background: "var(--border)", margin: "0 4px" }} />
-        <button className={`chip${watchOnly ? " active" : ""}`} title="Only tickers on your watchlist"
-          onClick={() => setWatchOnly((v) => !v)}>
-          Watchlist only
-        </button>
         <button className={`chip${valueOnly ? " active" : ""}`}
           title={`Trending non-ETF names ≥${Math.abs(VALUE_OFF_HIGH)}% below their 52-week high or within ${VALUE_NEAR_LOW}% of their 52-week low (not read bearish)`}
           onClick={() => setValueOnly((v) => !v)}>
@@ -258,7 +259,7 @@ export function RedditPage({ companies, onCompany }: {
         filterable={false}
         initialSort={{ key: "rank", dir: "asc" }}
         empty={rows.length === 0
-          ? "No Reddit snapshots yet — the summa-reddit workflow writes the first one on its next daily run."
+          ? "None of your watchlist stocks were among the most discussed in the last 10 days."
           : dipsOnly && dipCount === 0
             ? "No dips flagged for this day. The dip watch runs after the US close."
             : "No tickers match."}

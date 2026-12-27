@@ -6,7 +6,7 @@ name: summa-cleanup
 
 on:
   schedule:
-    - cron: "0 3 1 * *"     # 03:00 UTC on the 1st of every month
+    - cron: "0 3 * * 0"     # 03:00 UTC every Sunday, so 30-day tables never hold 60 days
   workflow_dispatch: {}
 
 permissions:

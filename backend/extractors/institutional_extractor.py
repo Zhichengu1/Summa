@@ -1,15 +1,10 @@
 """Institutional holdings (13F-HR) → `institutional_holdings`.
 
-Approach: scan a curated list of top institutional managers' most recent
-13F-HR filings and keep positions in watchlist companies. This is the
-legitimate direction (specific managers, not "who holds stock X"), so it avoids
-the reverse-lookup trap in the edgartools sharp-edges guide.
-
-`Filings.filter()` does NOT accept a `company=` name argument — it only filters
-by cik/ticker/accession/form/date. So we pull the quarter index as a DataFrame
-(`to_pandas()`), match manager names there, then fetch ONLY the matched filings
-via `find(accession)`. This touches ~50 filings (one per curated manager), not
-all ~9,500.
+Approach: for each curated manager (by SEC filer number), read the 13F filings that
+report the quarter wanted, apply amendments, follow notices to whoever reports on the
+manager's behalf, and keep positions in watchlist companies. This is the legitimate
+direction (specific managers, not "who holds stock X"), so it avoids the reverse-lookup
+trap in the edgartools sharp-edges guide. A manager with no report is logged as a warning.
 
 NOTE on units: edgartools' `holdings.Value` is already in ACTUAL DOLLARS in
 current versions (verified: Vanguard's NVDA position reads ~$422B). Do NOT
@@ -23,81 +18,80 @@ import logging
 import os
 from datetime import datetime, timezone
 from typing import Any, TypedDict
+from xml.etree import ElementTree
 
 import pandas as pd
-from edgar import get_filings, find
+from edgar import Company
+from edgar.thirteenf import ThirteenF
 
 import db
 from watchlist import WATCHLIST, get_active_watchlist
 
 logger = logging.getLogger(__name__)
 
-# Curated list of large institutional managers — the universe of "companies that
-# invest in other companies" that the Managers view and per-company holders surface
-# are built from. Each entry is a SUBSTRING chosen to match EXACTLY ONE EDGAR 13F
-# filer (verified against the live 13F-HR index); the match is by literal substring
-# (regex=False) and the FIRST match wins, so an ambiguous substring would silently
-# grab the wrong filer. When adding a manager, confirm its substring resolves to a
-# single filer (e.g. "VANGUARD GROUP" → "VANGUARD GROUP INC", not the "Vanguard
-# Personalized Indexing" subsidiary; "BLACKROCK" because the filer "BlackRock, Inc."
-# has a comma that breaks "BLACKROCK INC"; "BRIDGEWATER ASSOCIATES" not the
-# ambiguous "BRIDGEWATER").
-_TOP_MANAGERS = [
+_FORMS = ["13F-HR", "13F-HR/A", "13F-NT", "13F-NT/A"]
+
+# Curated large institutional managers: stored label → SEC filer number (CIK). Filers are
+# found by CIK, never by name, because names change (Franklin Resources became Franklin
+# Templeton in 2026). When a manager stops reporting its own holdings and files a notice
+# (13F-NT) instead, _collect follows the notice to whoever now reports for it, so a
+# reorganisation (Vanguard, Pershing Square) needs no change here.
+_TOP_MANAGERS: dict[str, str] = {
     # ── Index / mega asset managers + bank trust desks ──────────────────────────
-    "VANGUARD GROUP",
-    "BLACKROCK",
-    "STATE STREET CORP",
-    "FMR LLC",                         # Fidelity
-    "JPMORGAN CHASE",
-    "PRICE T ROWE",
-    "WELLINGTON MANAGEMENT GROUP",
-    "GEODE CAPITAL MANAGEMENT",
-    "NORTHERN TRUST CORP",
-    "MORGAN STANLEY",
-    "GOLDMAN SACHS GROUP",
-    "INVESCO LTD",
-    "DIMENSIONAL FUND ADVISORS",
-    "BANK OF AMERICA CORP",
-    "CITADEL ADVISORS",
-    "FRANKLIN RESOURCES",              # Franklin Templeton
-    "CHARLES SCHWAB INVESTMENT",
-    "ALLIANCEBERNSTEIN",
-    "JANUS HENDERSON",
-    "BANK OF NEW YORK MELLON",
-    "WELLS FARGO",
-    "UBS GROUP",
-    "AMUNDI",
-    "CAPITAL RESEARCH GLOBAL",         # Capital Group divisions (file separately)
-    "CAPITAL WORLD INVESTORS",
-    "BLACKSTONE",
+    "VANGUARD GROUP": "102909",
+    "BLACKROCK": "2012383",
+    "STATE STREET CORP": "93751",
+    "FMR LLC": "315066",                         # Fidelity
+    "JPMORGAN CHASE": "19617",
+    "PRICE T ROWE": "80255",
+    "WELLINGTON MANAGEMENT GROUP": "902219",
+    "GEODE CAPITAL MANAGEMENT": "1214717",
+    "NORTHERN TRUST CORP": "73124",
+    "MORGAN STANLEY": "895421",
+    "GOLDMAN SACHS GROUP": "886982",
+    "INVESCO LTD": "914208",
+    "DIMENSIONAL FUND ADVISORS": "354204",
+    "BANK OF AMERICA CORP": "70858",
+    "CITADEL ADVISORS": "1423053",
+    "FRANKLIN RESOURCES": "38777",              # Franklin Templeton
+    "CHARLES SCHWAB INVESTMENT": "884546",
+    "ALLIANCEBERNSTEIN": "1109448",
+    "JANUS HENDERSON": "1274173",
+    "BANK OF NEW YORK MELLON": "1390777",
+    "WELLS FARGO": "72971",
+    "UBS GROUP": "1610520",
+    "AMUNDI": "1330387",
+    "CAPITAL RESEARCH GLOBAL": "1422848",         # Capital Group divisions (file separately)
+    "CAPITAL WORLD INVESTORS": "1422849",
+    "BLACKSTONE": "1393818",
     # ── Notable hedge funds ─────────────────────────────────────────────────────
-    "BERKSHIRE HATHAWAY",
-    "BRIDGEWATER ASSOCIATES",
-    "RENAISSANCE TECHNOLOGIES",
-    "TWO SIGMA INVESTMENTS",
-    "MILLENNIUM MANAGEMENT",
-    "POINT72 ASSET MANAGEMENT",
-    "D. E. SHAW",
-    "AQR CAPITAL",
-    "ELLIOTT INVESTMENT",
-    "PERSHING SQUARE CAPITAL",
-    "TIGER GLOBAL",
-    "COATUE",
-    "VIKING GLOBAL",
-    "THIRD POINT",
-    "ICAHN",                           # Carl Icahn
-    "SOROS FUND",
+    "BERKSHIRE HATHAWAY": "1067983",
+    "BRIDGEWATER ASSOCIATES": "1350694",
+    "RENAISSANCE TECHNOLOGIES": "1037389",
+    "TWO SIGMA INVESTMENTS": "1179392",
+    "MILLENNIUM MANAGEMENT": "1273087",
+    "POINT72 ASSET MANAGEMENT": "1603466",
+    "D. E. SHAW": "1009207",
+    "AQR CAPITAL": "1167557",
+    "ELLIOTT INVESTMENT": "1791786",
+    "PERSHING SQUARE CAPITAL": "1336528",
+    "TIGER GLOBAL": "1167483",
+    "COATUE": "1135730",
+    "VIKING GLOBAL": "1103804",
+    "THIRD POINT": "1040273",
+    "ICAHN": "921669",                           # Carl Icahn
+    "SOROS FUND": "1029160",
     # ── Long-term / value investors ─────────────────────────────────────────────
-    "MARKEL",
-    "DODGE & COX",
-    "HARRIS ASSOCIATES",               # Oakmark
-    "BAILLIE GIFFORD",
-    "FISHER ASSET",                    # Fisher Investments
+    "MARKEL": "1096343",
+    "DODGE & COX": "200217",
+    "HARRIS ASSOCIATES": "813917",               # Oakmark
+    "BAILLIE GIFFORD": "1088875",
+    "FISHER ASSET": "850529",                    # Fisher Investments
     # ── Pensions / sovereign / foundations ──────────────────────────────────────
-    "NORGES BANK",                     # Norway sovereign wealth fund
-    "CANADA PENSION",
-    "GATES FOUNDATION",
-]
+    "NORGES BANK": "1374170",                     # Norway sovereign wealth fund
+    "CANADA PENSION": "1283718",
+    "GATES FOUNDATION": "1166559",
+}
 
 # Seeded defaults; refreshed to the FULL active watchlist (SEED ∪ queued) before
 # each fetch by _refresh_watchlist(), so 13F holders are captured for every tracked
@@ -174,6 +168,16 @@ def _top_holdings(holdings: pd.DataFrame, total_value: float, n: int) -> list[di
     return rows
 
 
+def _held_shares(holdings: pd.DataFrame) -> dict[str, float]:
+    """{cusip: shares} for every common-stock position, not just the top N."""
+    h = holdings
+    if "PutCall" in h.columns:
+        h = h[h["PutCall"].astype(str).str.strip() == ""]
+    if "Cusip" not in h.columns or "SharesPrnAmount" not in h.columns:
+        return {}
+    return {str(c).strip(): float(v) for c, v in h.groupby("Cusip")["SharesPrnAmount"].sum().items()}
+
+
 def _latest_available_filing_quarter() -> tuple[int, int]:
     """Return (year, quarter) of the EDGAR filing window holding the freshest 13F period.
 
@@ -226,6 +230,77 @@ def _managers_done(period: str) -> set[str]:
         return set()
 
 
+def _period_filings(cik: str, period: str) -> list[Any]:
+    """A filer's 13F filings that report `period`, oldest first (amendments included)."""
+    filings = Company(int(cik)).get_filings(form=_FORMS, trigger_full_load=False)
+    return sorted(
+        (f for f in (filings or []) if str(f.report_date or "")[:10] == period),
+        key=lambda f: (str(f.filing_date), f.accession_no),
+    )
+
+
+def _reported(filings: list[Any]) -> tuple[pd.DataFrame, Any] | None:
+    """One filer's holdings after its amendments, with the filing they rest on.
+
+    A RESTATEMENT replaces what came before; NEW HOLDINGS only adds positions that had
+    been kept confidential, so it is combined with the report it amends.
+    """
+    parts: list[pd.DataFrame] = []
+    source: Any = None
+    for filing in filings:
+        if not filing.form.startswith("13F-HR"):
+            continue
+        # The default constructor may swap in another filing made the same day.
+        report = ThirteenF(filing, use_latest_period_of_report=False)
+        holdings = report.holdings
+        if holdings is None or holdings.empty or "Ticker" not in holdings.columns:
+            continue
+        adds = filing.form.endswith("/A") and "NEW" in (report.amendment_type or "").upper()
+        if adds and parts:
+            parts.append(holdings)
+        else:
+            parts, source = [holdings], filing
+    return (pd.concat(parts, ignore_index=True), source) if parts else None
+
+
+def _reporting_managers(notice: Any) -> set[str]:
+    """Filer numbers a 13F-NT cover page says report this manager's holdings.
+
+    Read from the XML because edgartools (5.62) does not expose this list.
+    """
+    root = ElementTree.fromstring(notice.xml().encode("utf-8"))
+    return {
+        str(int(el.text)) for info in root.iter() if info.tag.endswith("}otherManagersInfo")
+        for el in info.iter() if el.tag.endswith("}cik") and (el.text or "").strip().isdigit()
+    }
+
+
+def _collect(cik: str, period: str) -> tuple[pd.DataFrame, Any] | None:
+    """A manager's full holdings for `period` and the filing to cite.
+
+    If it filed only a notice, the holdings are the sum of the reports of the managers
+    the notice names, and the notice (which lists them) is the filing cited. Raises when
+    one of those reports is missing, rather than storing part of a portfolio as the whole.
+    """
+    filings = _period_filings(cik, period)
+    own = _reported(filings)
+    if own is not None:
+        return own
+    notices = [f for f in filings if f.form.startswith("13F-NT")]
+    if not notices:
+        return None
+    others = _reporting_managers(notices[-1]) - {str(int(cik))}
+    if not others:
+        raise ValueError(f"notice {notices[-1].accession_no} names no filer number to follow")
+    parts = []
+    for other in sorted(others):
+        report = _reported(_period_filings(other, period))
+        if report is None:
+            raise ValueError(f"notice {notices[-1].accession_no} names filer {other}, which has no report yet")
+        parts.append(report[0])
+    return pd.concat(parts, ignore_index=True), notices[-1]
+
+
 def _populate_cache(
     year: int | None = None, quarter: int | None = None, *, only_missing: bool = False,
 ) -> None:
@@ -260,58 +335,30 @@ def _populate_cache(
             return
 
     _refresh_watchlist()
-    logger.info("  13F: fetching %d Q%d index", year, quarter)
-    try:
-        index_df = get_filings(form="13F-HR", year=year, quarter=quarter).to_pandas()
-    except Exception:
-        logger.exception("  get_filings(13F-HR).to_pandas() failed for %d Q%d", year, quarter)
-        return
-
-    if index_df.empty or "company" not in index_df.columns:
-        logger.warning("  13F index empty or missing 'company' column")
-        return
-
-    upper = index_df["company"].astype(str).str.upper()
-
-    for mgr in _TOP_MANAGERS:
+    period = _expected_period(year, quarter)
+    logger.info("  13F: fetching holdings for %s", period)
+    for mgr, cik in _TOP_MANAGERS.items():
         if mgr in skip:                          # already on file for this quarter
             continue
         try:
-            matches = index_df[upper.str.contains(mgr, na=False, regex=False)]
-            if matches.empty:
-                logger.info("  13F: no filer matched '%s'", mgr)
+            found = _collect(cik, period)
+            if found is None:
+                logger.warning("  13F: %s has no holdings report for %s", mgr, period)
                 continue
-
-            # If the substring hits multiple distinct filers (e.g. "MORGAN STANLEY"
-            # also matches "MORGAN STANLEY INSTITUTIONAL INVESTMENT ADVISORS"), prefer
-            # an exact name match — that's the parent's consolidated 13F — so the pick
-            # is deterministic rather than depending on index row order.
-            exact = matches[upper.loc[matches.index] == mgr]
-            row = exact.iloc[0] if not exact.empty else matches.iloc[0]
-            accession = str(row.get("accession_number") or "").strip()
-            if not accession:
-                continue
-
-            filing = find(accession)
-            holdings = getattr(filing.obj(), "holdings", None)
-            if holdings is None or holdings.empty or "Ticker" not in holdings.columns:
-                continue
-
+            holdings, source = found
             total_value = float(holdings["Value"].sum()) if "Value" in holdings.columns else 0.0
             top = _top_holdings(holdings, total_value, _TOP_N)
-            wl = holdings[holdings["Ticker"].isin(_WATCHLIST_TICKERS)].copy()
-
-            fd = getattr(filing, "filing_date", None)
             _cache[mgr] = {
-                "wl": wl,
+                "wl": holdings[holdings["Ticker"].isin(_WATCHLIST_TICKERS)].copy(),
                 "top": top,
-                "period": str(getattr(filing, "period_of_report", "") or "") or None,
-                "manager_cik": str(row.get("cik") or "").strip() or None,
-                "accession": accession,
-                "filed_at": f"{fd}T16:00:00+00:00" if fd else None,
+                "held": _held_shares(holdings),
+                "period": period,
+                "manager_cik": cik,
+                "accession": source.accession_no,
+                "filed_at": f"{source.filing_date}T16:00:00+00:00",
                 "total_value": total_value,
             }
-            logger.info("  13F cached: %s -> %d watchlist / %d top positions", mgr, len(wl), len(top))
+            logger.info("  13F cached: %s -> %d top positions", mgr, len(top))
         except Exception:
             logger.exception("  13F cache error for '%s'", mgr)
 
@@ -362,10 +409,13 @@ def _write_all_holders() -> int:
             })
     if not rows:
         return 0
-    return db.upsert_many(
+    written = db.upsert_many(
         "institutional_holdings", rows,
         on_conflict="cik,period_of_report,manager_name",
     )
+    if written:
+        db.delete_stale_13f("institutional_holdings", "cik", rows)
+    return written
 
 
 def _company_covered(cik: str, period: str) -> bool:
@@ -425,6 +475,11 @@ def _build_current_rows() -> list[dict[str, Any]]:
     return rows
 
 
+def _all_held() -> dict[str, dict[str, float]]:
+    """{manager_cik: {cusip: shares}} for every manager in the cache."""
+    return {e["manager_cik"]: e["held"] for e in _cache.values()}
+
+
 def _classify(cur_shares: float | None, prior_shares: float | None) -> tuple[str, float]:
     """Classify a position's quarter-over-quarter move. Returns (action, share_change).
 
@@ -452,10 +507,7 @@ def _prior_lookup() -> dict[str, tuple[str, dict[str, dict[str, Any]]]]:
     """
     cur_period = {e["manager_cik"]: e["period"] for e in _cache.values() if e["manager_cik"] and e["period"]}
     try:
-        stored = db._select_all(
-            "manager_portfolios",
-            "manager_cik, period_of_report, cusip, shares, value, ticker, issuer",
-        )
+        stored = db.fetch_manager_rows(list(cur_period))
     except Exception:
         logger.exception("  manager_portfolios prior read failed")
         return {}
@@ -480,13 +532,17 @@ def _prior_lookup() -> dict[str, tuple[str, dict[str, dict[str, Any]]]]:
 def _annotate_moves(
     current: list[dict[str, Any]],
     priors: dict[str, tuple[str, dict[str, dict[str, Any]]]],
+    held: dict[str, dict[str, float]],
+    prior_held: dict[str, dict[str, float]] | None = None,
 ) -> list[dict[str, Any]]:
     """Tag each current top-N position with its move vs the prior quarter + add exits.
 
     `priors` is {manager_cik: (prior_period, {cusip: prior_row})}. Mutates `current`
     in place (sets action / share_change / prior_shares / prior_value) and returns
     `current` plus synthesized 'exited' rows — prior top holdings no longer in the
-    current top set. This is the single source of truth for buy/sell classification,
+    current filing. `held` / `prior_held` are {manager_cik: {cusip: shares}} over the
+    WHOLE filing: only the top N is stored, and leaving or entering that list is not a
+    sale or a new purchase. This is the single source of truth for buy/sell classification,
     shared by the live pass (`ingest_manager_portfolios`) and the backfill
     (`backfill_quarters`), so both label moves identically.
     """
@@ -504,6 +560,14 @@ def _annotate_moves(
             continue
         prow = prior_entry[1].get(r["cusip"])
         prior_shares = prow.get("shares") if prow else None
+        if prow is None:
+            full = (prior_held or {}).get(r["manager_cik"])
+            if full is not None:
+                prior_shares = full.get(r["cusip"])
+            elif sum(1 for p in prior_entry[1].values() if p.get("shares")) >= _TOP_N:
+                # Only the prior top N is on file, so it may have been held below it.
+                r["prior_shares"] = r["prior_value"] = r["share_change"] = r["action"] = None
+                continue
         action, change = _classify(r.get("shares"), prior_shares)
         r["action"] = action
         r["share_change"] = change
@@ -513,13 +577,13 @@ def _annotate_moves(
     # Surface exits/sells: prior top holdings absent from the current top set.
     exits: list[dict[str, Any]] = []
     for mc, (_pp, pmap) in priors.items():
-        held = cur_cusips.get(mc, set())
+        top, all_held = cur_cusips.get(mc, set()), held.get(mc, {})
         sample = next((r for r in current if r["manager_cik"] == mc), None)
         if sample is None:
             continue
         for cusip, prow in pmap.items():
             ps = prow.get("shares")
-            if cusip in held or not ps:
+            if cusip in top or not ps or all_held.get(cusip):
                 continue
             exits.append({
                 "manager_cik": mc,
@@ -561,11 +625,13 @@ def ingest_manager_portfolios() -> int:
     if not current:
         return 0
 
-    rows = _annotate_moves(current, _prior_lookup())
+    rows = _annotate_moves(current, _prior_lookup(), _all_held())
     written = db.upsert_many(
         "manager_portfolios", rows,
         on_conflict="manager_cik,period_of_report,cusip",
     )
+    if written:
+        db.delete_stale_13f("manager_portfolios", "cusip", rows)
     logger.info(
         "  manager_portfolios: %d positions (%d exits) across %d managers",
         written, len(rows) - len(current), len(_cache),
@@ -652,6 +718,7 @@ def backfill_quarters(n: int = 2) -> int:
     """
     total = 0
     prev: list[dict[str, Any]] | None = None
+    prev_held: dict[str, dict[str, float]] = {}
     for year, quarter in _recent_filing_quarters(n):
         holdings = _quarter_top_rows(year, quarter)   # populates _cache for this quarter
         if not holdings:
@@ -663,11 +730,13 @@ def backfill_quarters(n: int = 2) -> int:
                 r["prior_shares"] = r["prior_value"] = r["share_change"] = r["action"] = None
             rows = holdings
         else:
-            rows = _annotate_moves(holdings, _priors_from_rows(prev))
+            rows = _annotate_moves(holdings, _priors_from_rows(prev), _all_held(), prev_held)
         written = db.upsert_many(
             "manager_portfolios", rows,
             on_conflict="manager_cik,period_of_report,cusip",
         )
+        if written:
+            db.delete_stale_13f("manager_portfolios", "cusip", rows)
         holders = _write_all_holders()                # _cache still holds this quarter
         logger.info(
             "  backfill: %dQ%d (period %s) -> %d portfolio rows, %d holders",
@@ -675,4 +744,5 @@ def backfill_quarters(n: int = 2) -> int:
         )
         total += written + holders
         prev = holdings  # top-N holdings only; exits are not a prior baseline
+        prev_held = _all_held()
     return total

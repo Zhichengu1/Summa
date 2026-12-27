@@ -1,30 +1,20 @@
-// Scorecard — renders the Health Scorecard produced by buildScorecard (lib/
-// scorecard.ts): an overall verdict + plain-English summary, then a grade per
-// shareholder dimension.
+// Scorecard — the health check from buildScorecard: a one-line verdict, then one line
+// per dimension with its grade and the figure behind it.
 import { InfoTip } from "./InfoTip";
 import { GRADE_LABEL, type ScorecardResult } from "../lib/domain/scorecard";
 
 export function Scorecard({ card }: { card: ScorecardResult }) {
   return (
-    <div className={`scorecard grade-${card.overall}`}>
-      <div className="sc-top">
-        <div className="sc-overall">
-          <span className="sc-overall-label">Health check</span>
-          <span className={`sc-badge grade-${card.overall}`}>{GRADE_LABEL[card.overall]}</span>
-        </div>
-        <p className="sc-summary">{card.summary}</p>
-      </div>
-      <div className="sc-grid">
-        {card.dims.map((dm) => (
-          <div key={dm.label} className={`sc-dim grade-${dm.grade}`}>
-            <div className="sc-dim-top">
-              <span className="sc-dim-label">{dm.label}{dm.term && <InfoTip term={dm.term} />}</span>
-              <span className={`sc-dim-grade grade-${dm.grade}`}>{GRADE_LABEL[dm.grade]}</span>
-            </div>
-            <div className="sc-dim-detail">{dm.detail}</div>
+    <div>
+      <p className="sc-summary"><strong className={`grade-${card.overall}`}>{GRADE_LABEL[card.overall]}.</strong> {card.summary}</p>
+      <dl className="facts">
+        {card.dims.map((d) => (
+          <div key={d.label}>
+            <dt>{d.label}{d.term && <InfoTip term={d.term} />}</dt>
+            <dd><span className="facts-note">{d.detail}</span><span className={`grade-${d.grade}`}>{GRADE_LABEL[d.grade]}</span></dd>
           </div>
         ))}
-      </div>
+      </dl>
     </div>
   );
 }
