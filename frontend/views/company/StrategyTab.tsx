@@ -54,7 +54,7 @@ export function StrategyTab({
   }, [rd, facts]);
 
   const capexData = useMemo(
-    () => (capex.points.length < 2 ? [] : capex.points.map((p) => ({ x: fmtPeriodLabel(p.period, capex.period), CapEx: p.value }))),
+    () => (capex.points.length < 2 ? [] : capex.points.map((p) => ({ x: fmtPeriodLabel(p.period, capex.period), CapEx: Math.abs(p.value) }))),
     [capex],
   );
 
@@ -93,20 +93,6 @@ export function StrategyTab({
               {profile.sector !== "—" && <span className="cat-chip sector">{profile.sector}</span>}
               {profile.industry !== "—" && <span className="cat-chip">{profile.industry}</span>}
             </div>
-            {profile.thesis && <p className="strategy-focus">{profile.thesis}</p>}
-            {profile.themes.length > 0 && (
-              <>
-                <div className="label-caps" style={{ marginBottom: 10 }}>Investing in / next-trend bets</div>
-                <div className="theme-grid">
-                  {profile.themes.map((t) => (
-                    <div key={t.name} className="theme-card">
-                      <div className="theme-name">{t.name}</div>
-                      <div className="theme-note">{t.note}</div>
-                    </div>
-                  ))}
-                </div>
-              </>
-            )}
           </div>
         ) : (
           <div className="empty-note">No industry profile on file for this company.</div>

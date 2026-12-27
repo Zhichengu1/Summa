@@ -1,6 +1,8 @@
 // Data access layer — the only place that talks to Supabase.
 import { supabase } from "./supabase";
 import { cached } from "./cache";
+import type { RedditMention } from "../domain/discover";
+import { FACT_DAYS, isoDaysAgo, NEWS_WINDOW_DAYS, RECENT_DAYS } from "../utils/window";
 import { CORE_WATCHLIST } from "./watchlist";
 import type {
   Company, FinancialFact, Filing,
@@ -8,7 +10,7 @@ import type {
   CorporateEvent, EarningsEvent, LateFiling, SecuritiesOffering,
   BeneficialOwnership, ProposedSale, DailyPrice,
   CompanyProfileRow, CompanyThemeRow, EntityRow, CompanySummary, Ipo, NewsItem, MarketNews,
-  RedditTrend, CongressTrade, CotReport, OptionsSnapshot, ThemeTrend,
+  RedditTrend, BoardThread, CongressBuy, CongressTrade, CotReport, OptionsSnapshot, ThemeTrend,
 } from "../types";
 
 // Whole-table read, paged in 1000-row chunks. Any "fetch every row" query must use
@@ -17,12 +19,17 @@ import type {
 async function selectAllPaged<T>(
   table: string, columns: string, order?: { col: string; asc?: boolean },
   gte?: { col: string; value: string },
+  scope?: { col: string; values: string[]; or?: string },   // only rows whose col is in values (or that match `or`)
 ): Promise<T[]> {
   const PAGE = 1000;
   const out: T[] = [];
   for (let start = 0; ; start += PAGE) {
     let q = supabase.from(table).select(columns).range(start, start + PAGE - 1);
     if (gte) q = q.gte(gte.col, gte.value);
+    if (scope) {
+      const list = `(${scope.values.map((v) => `"${v}"`).join(",")})`;
+      q = scope.or ? q.or(`${scope.col}.in.${list},${scope.or}`) : q.in(scope.col, scope.values);
+    }
     if (order) q = q.order(order.col, { ascending: order.asc ?? true });
     const { data, error } = await q;
     if (error || !data || data.length === 0) break;
@@ -32,15 +39,35 @@ async function selectAllPaged<T>(
   return out;
 }
 
+// `.in()` lists travel in the URL, so long ones are split.
+function chunks<T>(list: T[], size = 150): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
+  return out;
+}
+
+const SUMMARY_COLS = "cik, ticker, last_close, as_of, chg_1d, ret_ytd, pct_off_high, rsi14, pct_from_50, pct_from_200, ma_cross, vol_spike, new_52w_high, new_52w_low, spark, filings_30d, last_filing_form, last_filing_at, net_insider_90d, cluster_buy";
+
 // One small precomputed row per company (company_summary), paged so the read scales
 // to any watchlist size. Replaces fetching every company's full price history
 // client-side (which capped out ~80 companies). Returns [] so callers fall back.
-export async function fetchCompanySummaries(): Promise<CompanySummary[]> {
+// `ciks` limits the read to the watchlist; omit it only where a page needs every company.
+export async function fetchCompanySummaries(ciks?: string[]): Promise<CompanySummary[]> {
+  if (ciks) {
+    if (!ciks.length) return [];
+    const list = [...ciks].sort();
+    return cached(`company_summary:${list.join()}`, 5 * 60_000, async () => {
+      const parts = await Promise.all(chunks(list).map((c) => supabase
+        .from("company_summary").select(SUMMARY_COLS).in("cik", c)));
+      const bad = parts.find((p) => p.error);
+      if (bad?.error) throw bad.error;
+      return parts.flatMap((p) => (p.data ?? []) as unknown as CompanySummary[]);
+    }).catch(() => []);
+  }
   // Cached: the root shell (dock prices) and the dashboard both read this on the
   // same load — one request serves both, and revisits inside 5 min are free.
   return cached("company_summary", 5 * 60_000, () => selectAllPaged<CompanySummary>(
-    "company_summary",
-    "cik, ticker, last_close, as_of, chg_1d, ret_ytd, pct_off_high, rsi14, pct_from_50, pct_from_200, ma_cross, vol_spike, new_52w_high, new_52w_low, spark, filings_30d, last_filing_form, last_filing_at, net_insider_90d, cluster_buy",
+    "company_summary", SUMMARY_COLS,
   ));
 }
 
@@ -59,45 +86,32 @@ export async function fetchIpos(): Promise<Ipo[]> {
 // A bounded recency window on the transaction date, paged so it scales; the
 // Congress view aggregates consensus buys/sells client-side from these rows.
 //
-// Egress: this table is the largest thing the frontend reads (~0.6 KB/row full,
-// ~0.3 KB/row lean; ~1.6k rows in 120 days). Both loaders are cached for 30 min
-// (the backend refreshes the table ~daily), and the dashboard uses the lean
-// column set — enough for the tracker and its hover card, none of the tape's
-// document/return columns. Keep `days` at 120: the tracker's widest window (60d)
-// plus its previous window for momentum.
+// Egress: this table is the largest thing the frontend reads (~0.6 KB/row, ~1.6k rows
+// in 120 days), so it is cached for 30 min (the backend refreshes it ~daily) and read
+// only by the Congress page. 60 days: the 30 shown plus the 30 before, for the comparison.
 const CONGRESS_TTL = 30 * 60_000;
+const CONGRESS_MAX_LAG = 75;   // days from trade to disclosure
 const CONGRESS_FULL_COLS = "id, chamber, party, state, office, filer_id, filer_name, ticker, asset_name, side, transaction_date, filing_date, is_late, owner, amount_low, amount_high, amount_label, doc_url, ret_since, excess_since";
-const CONGRESS_LEAN_COLS = "chamber, party, state, filer_id, filer_name, ticker, asset_name, side, transaction_date, owner, amount_low, amount_high, amount_label";
 
 function congressSince(days: number): string {
   return new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
 }
 
-/** Full rows (the Congress page: tracker + consensus + trade tape). */
-export async function fetchCongressTrades(days = 120): Promise<CongressTrade[]> {
-  return cached(`congress:full:${days}`, CONGRESS_TTL, () => selectAllPaged<CongressTrade>(
+/** Full rows for these tickers only (the Congress page shows watchlist stocks). */
+export async function fetchCongressTrades(tickers: string[], days = 60): Promise<CongressTrade[]> {
+  if (!tickers.length) return [];
+  const list = [...tickers].sort();
+  // Disclosures arrive up to 45 days after the trade, so the window is by filing date. Trades
+  // disclosed far later (old paper reports) are history, not news, and are left out.
+  const rows = await cached(`congress:${days}:${list.join()}`, CONGRESS_TTL, () => selectAllPaged<CongressTrade>(
     "congress_trades", CONGRESS_FULL_COLS,
     { col: "transaction_date", asc: false },
-    { col: "transaction_date", value: congressSince(days) },
+    { col: "transaction_date", value: congressSince(days + CONGRESS_MAX_LAG) },
+    { col: "ticker", values: list },
   ));
-}
-
-/** Lean rows (the dashboard tracker + hover card only) — about half the bytes. */
-export async function fetchCongressTradesLean(days = 120): Promise<CongressTrade[]> {
-  return cached(`congress:lean:${days}`, CONGRESS_TTL, async () => {
-    const rows = await selectAllPaged<Partial<CongressTrade>>(
-      "congress_trades", CONGRESS_LEAN_COLS,
-      { col: "transaction_date", asc: false },
-      { col: "transaction_date", value: congressSince(days) },
-    );
-    // Fill the columns the lean select omits so the shared type stays honest
-    // (the row id is only a table key; a synthetic one is enough here).
-    return rows.map((r, i) => ({
-      id: `${r.ticker}:${r.filer_id ?? ""}:${r.transaction_date}:${i}`,
-      branch: null, office: null, transaction_type: null, filing_date: null, is_late: null,
-      doc_url: null, ret_since: null, excess_since: null, ...r,
-    }) as CongressTrade);
-  });
+  const from = congressSince(days);
+  return rows.filter((r) => !!r.filing_date && r.filing_date >= from
+    && Date.parse(r.filing_date) - Date.parse(r.transaction_date) <= CONGRESS_MAX_LAG * 86_400_000);
 }
 
 // Weekly CFTC COT positioning (cot_reports), global/market-wide. Fetches the
@@ -163,6 +177,20 @@ export async function fetchOptionsHistory(cik: string, days = 120): Promise<Opti
   return data as unknown as OptionsSnapshot[];
 }
 
+/** Economy-related board threads of the last 9 days, newest first. Throws if unreadable. */
+export function fetchBoardThreads(days = 9): Promise<BoardThread[]> {
+  return cached(`boards:${days}`, 10 * 60_000, async () => {
+    const { data, error } = await supabase
+      .from("board_threads")
+      .select("board, thread_no, created_at, last_reply_at, title, topics, replies, url, first_seen_at")
+      .gte("created_at", new Date(Date.now() - days * 86_400_000).toISOString())
+      .order("created_at", { ascending: false })
+      .limit(1000);                                   // about 20-40 threads a day
+    if (error || !data) throw error ?? new Error("board_threads read failed");
+    return data as BoardThread[];
+  });
+}
+
 // Daily Reddit most-discussed snapshots (reddit_trends), global/market-wide.
 // A bounded recency window (~top-50/day × `days`, well under one PostgREST page)
 // ordered newest day first, best rank first — the Reddit Buzz view splits it into
@@ -170,17 +198,19 @@ export async function fetchOptionsHistory(cik: string, days = 120): Promise<Opti
 // (last_price…is_etf) only exist after the 2026-07 schema.sql re-run, so on a
 // column error we retry with the legacy set instead of blanking the view.
 // Returns [] on (unrecoverable) error.
-export function fetchRedditTrends(days = 10): Promise<RedditTrend[]> {
-  // ~500 rows (10 days × top 50), market-wide: cached 10 min like the other
-  // market-wide reads. Snapshots change a few times a day at most. A failed read
+export function fetchRedditTrends(tickers: string[], days = 7): Promise<RedditTrend[]> {
+  if (!tickers.length) return Promise.resolve([]);
+  const list = [...tickers].sort();
+  // Watchlist tickers only, cached 10 min. Snapshots change a few times a day at most. A failed read
   // throws inside the loader so it is never cached, and the caller gets [].
-  return cached(`reddit:${days}`, 10 * 60_000, async () => {
+  return cached(`reddit:${days}:${list.join()}`, 10 * 60_000, async () => {
     const cutoff = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
     const base = "trend_date, ticker, name, rank, mentions, upvotes, rank_change, mentions_change, sentiment, sentiment_score, source";
     const query = (cols: string) => supabase
       .from("reddit_trends")
       .select(cols)
       .gte("trend_date", cutoff)
+      .in("ticker", list)
       .order("trend_date", { ascending: false })
       .order("rank", { ascending: true })
       .limit(1000);
@@ -207,15 +237,18 @@ export async function fetchCompanies(): Promise<Company[]> {
   return data;
 }
 
-// Watchlist-wide news feed — recent Google News headlines across every ingested
-// company (company_news), newest first. Powers the top-level News view (a
+// Watchlist news feed — recent Google News headlines for these companies only
+// (company_news), newest first. Powers the top-level News view (a
 // recent-`limit` window, mirroring fetchFilings). Returns [] on error.
 // 300 most-recent headlines (~1 KB each — the largest read on first paint, so
 // the cap is deliberate; the nav badge and News view only need the recent tail).
-export async function fetchNews(limit = 300): Promise<NewsItem[]> {
+export async function fetchNews(ciks: string[], limit = 300): Promise<NewsItem[]> {
+  if (!ciks.length) return [];
   const { data, error } = await supabase
     .from("company_news")
-    .select("cik, ticker, company_name, guid, title, link, source, summary, published_at, importance, category")
+    .select("cik, ticker, company_name, guid, title, link, source, published_at, importance, category")
+    .in("cik", ciks)
+    .gte("published_at", isoDaysAgo(NEWS_WINDOW_DAYS))
     .order("published_at", { ascending: false })
     .limit(limit);
   if (error || !data) return [];
@@ -229,6 +262,7 @@ export async function fetchNewsForCik(cik: string, limit = 100): Promise<NewsIte
     .from("company_news")
     .select("cik, ticker, company_name, guid, title, link, source, summary, published_at, importance, category")
     .eq("cik", cik)
+    .gte("published_at", isoDaysAgo(RECENT_DAYS))
     .order("published_at", { ascending: false })
     .limit(limit);
   if (error || !data) return [];
@@ -241,10 +275,65 @@ export async function fetchMarketNews(limit = 200): Promise<MarketNews[]> {
   const { data, error } = await supabase
     .from("market_news")
     .select("guid, source, category, importance, title, link, summary, published_at")
+    .gte("published_at", isoDaysAgo(NEWS_WINDOW_DAYS))
+    .or("category.is.null,category.neq.Discover")   // those belong to the Discover page
     .order("published_at", { ascending: false })
     .limit(limit);
   if (error || !data) return [];
   return data as MarketNews[];
+}
+
+// ── Discover: small market-wide reads, only when that page is opened, cached 30 min ──
+export async function fetchDiscoverNews(): Promise<MarketNews[]> {
+  return cached("discover:news", CONGRESS_TTL, async () => {
+    const { data, error } = await supabase
+      .from("market_news")
+      .select("guid, source, category, importance, title, link, published_at")
+      .eq("category", "Discover")
+      .gte("published_at", isoDaysAgo(NEWS_WINDOW_DAYS))
+      .order("published_at", { ascending: false })
+      .limit(250);
+    return error || !data ? [] : (data as MarketNews[]);
+  });
+}
+
+export async function fetchRedditBoard(): Promise<RedditMention[]> {
+  return cached("discover:reddit", CONGRESS_TTL, async () => {
+    const { data, error } = await supabase
+      .from("reddit_trends")
+      .select("trend_date, ticker, name, rank, mentions, rank_change, mentions_change, is_etf")
+      .gte("trend_date", isoDaysAgo(2))
+      .order("trend_date", { ascending: false }).order("rank")
+      .limit(120);
+    return error || !data ? [] : (data as RedditMention[]);
+  });
+}
+
+export async function fetchCongressBuys(): Promise<CongressBuy[]> {
+  return cached("discover:congress", CONGRESS_TTL, async () => {
+    const from = congressSince(RECENT_DAYS);
+    const { data, error } = await supabase
+      .from("congress_trades")
+      .select("ticker, filer_id, filer_name, transaction_date, filing_date")
+      .eq("side", "buy").gte("filing_date", from)
+      .gte("transaction_date", congressSince(RECENT_DAYS + CONGRESS_MAX_LAG))
+      .order("filing_date", { ascending: false })
+      .limit(1000);
+    if (error || !data) return [];
+    return (data as CongressBuy[]).filter((r) => Date.parse(r.filing_date) - Date.parse(r.transaction_date) <= CONGRESS_MAX_LAG * 86_400_000);
+  });
+}
+
+export async function fetchPricedOfferings(): Promise<Ipo[]> {
+  return cached("discover:offerings", CONGRESS_TTL, async () => {
+    const { data, error } = await supabase
+      .from("ipos")
+      .select("cik, accession_number, company_name, ticker, form, status, is_spac, price, shares, proceeds, offering_type, filing_url, filed_at")
+      .eq("status", "priced").gte("filed_at", isoDaysAgo(RECENT_DAYS))
+      .order("filed_at", { ascending: false })
+      .limit(100);
+    return error || !data ? [] : (data as Ipo[]);
+  });
 }
 
 // Realtime: prepend new market-intelligence items as the pipeline inserts them.
@@ -254,16 +343,19 @@ export function subscribeMarketNews(onInsert: (n: MarketNews) => void): () => vo
     .on(
       "postgres_changes",
       { event: "INSERT", schema: "public", table: "market_news" },
-      (payload) => onInsert(payload.new as MarketNews),
+      (payload) => { const n = payload.new as MarketNews; if (n.category !== "Discover") onInsert(n); },
     )
     .subscribe();
   return () => { supabase.removeChannel(channel); };
 }
 
-export async function fetchFilings(limit = 200): Promise<Filing[]> {
+export async function fetchFilings(ciks: string[], limit = 200): Promise<Filing[]> {
+  if (!ciks.length) return [];
   const { data, error } = await supabase
     .from("filings")
     .select("accession_number, cik, ticker, company_name, form_type, filed_at, period_of_report, filing_url")
+    .in("cik", ciks)
+    .gte("filed_at", isoDaysAgo(RECENT_DAYS))
     .order("filed_at", { ascending: false })
     .limit(limit);
   if (error || !data) return [];
@@ -275,19 +367,31 @@ export async function fetchFilingsForCik(cik: string, limit = 50): Promise<Filin
     .from("filings")
     .select("accession_number, cik, ticker, company_name, form_type, filed_at, period_of_report, filing_url")
     .eq("cik", cik)
+    // The last month, plus the newest reports so results can link to their own filing.
+    .or(`filed_at.gte.${isoDaysAgo(RECENT_DAYS)},form_type.in.(10-K,10-Q)`)
     .order("filed_at", { ascending: false })
     .limit(limit);
   if (error || !data) return [];
   return data as Filing[];
 }
 
+/** A company's recent facts (FACT_DAYS). Paged: most companies hold more than the 1,000 rows one read returns. */
 export async function fetchFinancialFacts(cik: string): Promise<FinancialFact[]> {
-  const { data, error } = await supabase
-    .from("financial_facts")
-    .select("cik, ticker, statement, label, concept, standard_concept, period_end, period_type, fiscal_year, value, display_order")
-    .eq("cik", cik);
-  if (error || !data) return [];
-  return data as FinancialFact[];
+  const PAGE = 1000;
+  const out: FinancialFact[] = [];
+  for (let start = 0; ; start += PAGE) {
+    const { data, error } = await supabase
+      .from("financial_facts")
+      .select("cik, ticker, statement, label, concept, standard_concept, period_end, period_type, fiscal_year, value, display_order")
+      .eq("cik", cik)
+      .gte("period_end", isoDaysAgo(FACT_DAYS))
+      .order("id")
+      .range(start, start + PAGE - 1);
+    if (error || !data) break;
+    out.push(...(data as FinancialFact[]));
+    if (data.length < PAGE) break;
+  }
+  return out;
 }
 
 export async function fetchInsiderTransactions(cik: string): Promise<InsiderTransaction[]> {
@@ -295,6 +399,7 @@ export async function fetchInsiderTransactions(cik: string): Promise<InsiderTran
     .from("insider_transactions")
     .select("cik, ticker, accession_number, filer_name, filer_title, transaction_date, transaction_code, acquired_disposed, shares, price, value, shares_after, is_10b5_1, filing_url, filed_at")
     .eq("cik", cik)
+    .gte("transaction_date", isoDaysAgo(RECENT_DAYS))
     .order("transaction_date", { ascending: false })
     .limit(200);
   if (error || !data) return [];
@@ -359,17 +464,19 @@ function managerPortfolioSince(): string {
 // manager_portfolios is slowly-changing (refreshed once per quarter), so the read is
 // memoized for the session: the first Institutional Investors visit pays the paged
 // fetch, repeat visits resolve the cached promise instantly. A full reload re-fetches.
-let _managerPortfoliosCache: Promise<ManagerPortfolio[]> | null = null;
-export function fetchManagerPortfolios(): Promise<ManagerPortfolio[]> {
-  if (!_managerPortfoliosCache) {
-    _managerPortfoliosCache = selectAllPaged<ManagerPortfolio>(
+//
+// Only positions in `tickers` (the watchlist) are read, plus each manager's largest
+// position per quarter. That one row carries the manager's true latest quarter: without
+// it, a manager who no longer holds any watchlist stock would show an old quarter as new.
+export function fetchManagerPortfolios(tickers: string[]): Promise<ManagerPortfolio[]> {
+  const list = [...tickers].sort();
+  return cached(`managers:${list.join()}`, 24 * 3_600_000, () => selectAllPaged<ManagerPortfolio>(
       "manager_portfolios",
       "manager_cik, manager_name, period_of_report, accession_number, rank, cusip, ticker, issuer, shares, value, pct_of_portfolio, prior_shares, prior_value, share_change, action, filed_at",
       { col: "value", asc: false },
       { col: "period_of_report", value: managerPortfolioSince() },
-    ).catch((e) => { _managerPortfoliosCache = null; throw e; });  // don't cache failures
-  }
-  return _managerPortfoliosCache;
+      { col: "ticker", values: list, or: "rank.eq.1" },
+  ));
 }
 
 // Holdings where THIS company is the filing manager — i.e. the equity stakes it
@@ -392,6 +499,7 @@ export async function fetchCorporateEvents(cik: string): Promise<CorporateEvent[
     .from("corporate_events")
     .select("cik, ticker, accession_number, event_date, item_code, event_class, summary, filed_at")
     .eq("cik", cik)
+    .gte("event_date", isoDaysAgo(RECENT_DAYS))
     .order("event_date", { ascending: false })
     .limit(200);
   if (error || !data) return [];
@@ -403,6 +511,7 @@ export async function fetchEarningsEvents(cik: string): Promise<EarningsEvent[]>
     .from("earnings_events")
     .select("cik, ticker, accession_number, period, reported_date, revenue, diluted_eps, net_income, guidance_action, guidance_low, guidance_high, filed_at")
     .eq("cik", cik)
+    .gte("reported_date", isoDaysAgo(500))   // older reports only date the next one and give growth
     .order("reported_date", { ascending: false })
     .limit(50);
   if (error || !data) return [];
@@ -414,6 +523,7 @@ export async function fetchLateFilings(cik: string): Promise<LateFiling[]> {
     .from("late_filings")
     .select("cik, ticker, accession_number, nt_form, subject_form, period, reason_excerpt, filed_at")
     .eq("cik", cik)
+    .gte("filed_at", isoDaysAgo(RECENT_DAYS))
     .order("filed_at", { ascending: false });
   if (error || !data) return [];
   return data as LateFiling[];
@@ -424,6 +534,7 @@ export async function fetchSecuritiesOfferings(cik: string): Promise<SecuritiesO
     .from("securities_offerings")
     .select("cik, ticker, accession_number, form, offering_type, amount, shares, filed_at")
     .eq("cik", cik)
+    .gte("filed_at", isoDaysAgo(RECENT_DAYS))
     .order("filed_at", { ascending: false });
   if (error || !data) return [];
   return data as SecuritiesOffering[];
@@ -434,6 +545,7 @@ export async function fetchBeneficialOwnership(cik: string): Promise<BeneficialO
     .from("beneficial_ownership")
     .select("cik, ticker, accession_number, filer_name, schedule, is_activist, pct_of_class, shares, purpose_excerpt, filed_at")
     .eq("cik", cik)
+    .gte("filed_at", isoDaysAgo(RECENT_DAYS))
     .order("filed_at", { ascending: false });
   if (error || !data) return [];
   return data as BeneficialOwnership[];
@@ -444,6 +556,7 @@ export async function fetchProposedSales(cik: string): Promise<ProposedSale[]> {
     .from("proposed_sales")
     .select("cik, ticker, accession_number, seller_name, relationship, shares, approx_value, approx_date, filed_at")
     .eq("cik", cik)
+    .gte("filed_at", isoDaysAgo(RECENT_DAYS))
     .order("filed_at", { ascending: false });
   if (error || !data) return [];
   return data as ProposedSale[];
@@ -483,14 +596,20 @@ async function inChunked<T>(ciks: string[], run: (subset: string[]) => Promise<T
 // scales to any watchlist size without overrunning the request URL.
 export async function fetchIncomeFactsForCiks(ciks: string[]): Promise<FinancialFact[]> {
   if (!ciks.length) return [];
+  // Paged: a watchlist holds several thousand rows, and one read returns at most 1,000.
   return inChunked<FinancialFact>(ciks, async (subset) => {
-    const { data, error } = await supabase
-      .from("financial_facts")
-      .select("cik, ticker, statement, label, concept, standard_concept, period_end, period_type, fiscal_year, value, display_order")
-      .in("cik", subset)
-      .eq("statement", "income")
-      .limit(20000);  // generous per-chunk cap: ~income line-items × periods × chunk size
-    return error || !data ? [] : (data as FinancialFact[]);
+    const out: FinancialFact[] = [];
+    for (let start = 0; ; start += 1000) {
+      const { data, error } = await supabase
+        .from("financial_facts")
+        .select("cik, ticker, statement, label, concept, standard_concept, period_end, period_type, fiscal_year, value, display_order")
+        .in("cik", subset).eq("statement", "income").gte("period_end", isoDaysAgo(FACT_DAYS))
+        .order("id").range(start, start + 999);
+      if (error || !data) break;
+      out.push(...(data as FinancialFact[]));
+      if (data.length < 1000) break;
+    }
+    return out;
   });
 }
 
@@ -560,10 +679,8 @@ async function fetchRecentScoped<T extends { cik: string }>(
   return merged.sort((a, b) => key(b).localeCompare(key(a))).slice(0, cap);
 }
 
-// Windows below match each signal's lookback in pulse.ts buildSignals:
-//   insider cluster/flow = 90d · guidance = latest print · 8-K tape = recent ·
-//   activist stake = standing (long) · dilution = trailing 12mo · late = on-record.
-export function fetchRecentInsider(ciks?: string[], sinceDays = 120): Promise<InsiderTransaction[]> {
+// The last month only. Earnings go back further to estimate the next report date.
+export function fetchRecentInsider(ciks?: string[], sinceDays = RECENT_DAYS): Promise<InsiderTransaction[]> {
   return fetchRecentScoped<InsiderTransaction>(
     "insider_transactions",
     "cik, ticker, accession_number, filer_name, filer_title, transaction_date, transaction_code, acquired_disposed, shares, price, value, shares_after, is_10b5_1, filing_url, filed_at",
@@ -571,7 +688,7 @@ export function fetchRecentInsider(ciks?: string[], sinceDays = 120): Promise<In
   );
 }
 
-export function fetchRecentEarnings(ciks?: string[], sinceDays = 220): Promise<EarningsEvent[]> {
+export function fetchRecentEarnings(ciks?: string[], sinceDays = 400): Promise<EarningsEvent[]> {
   return fetchRecentScoped<EarningsEvent>(
     "earnings_events",
     "cik, ticker, accession_number, period, reported_date, revenue, diluted_eps, net_income, guidance_action, guidance_low, guidance_high, filed_at",
@@ -579,7 +696,7 @@ export function fetchRecentEarnings(ciks?: string[], sinceDays = 220): Promise<E
   );
 }
 
-export function fetchRecentEvents(ciks?: string[], sinceDays = 150): Promise<CorporateEvent[]> {
+export function fetchRecentEvents(ciks?: string[], sinceDays = RECENT_DAYS): Promise<CorporateEvent[]> {
   return fetchRecentScoped<CorporateEvent>(
     "corporate_events",
     "cik, ticker, accession_number, event_date, item_code, event_class, summary, filed_at",
@@ -587,7 +704,7 @@ export function fetchRecentEvents(ciks?: string[], sinceDays = 150): Promise<Cor
   );
 }
 
-export function fetchRecentBeneficial(ciks?: string[], sinceDays = 600): Promise<BeneficialOwnership[]> {
+export function fetchRecentBeneficial(ciks?: string[], sinceDays = RECENT_DAYS): Promise<BeneficialOwnership[]> {
   return fetchRecentScoped<BeneficialOwnership>(
     "beneficial_ownership",
     "cik, ticker, accession_number, filer_name, schedule, is_activist, pct_of_class, shares, purpose_excerpt, filed_at",
@@ -595,7 +712,7 @@ export function fetchRecentBeneficial(ciks?: string[], sinceDays = 600): Promise
   );
 }
 
-export function fetchRecentOfferings(ciks?: string[], sinceDays = 400): Promise<SecuritiesOffering[]> {
+export function fetchRecentOfferings(ciks?: string[], sinceDays = RECENT_DAYS): Promise<SecuritiesOffering[]> {
   return fetchRecentScoped<SecuritiesOffering>(
     "securities_offerings",
     "cik, ticker, accession_number, form, offering_type, amount, shares, filed_at",
@@ -603,7 +720,7 @@ export function fetchRecentOfferings(ciks?: string[], sinceDays = 400): Promise<
   );
 }
 
-export function fetchRecentLateFilings(ciks?: string[], sinceDays = 600): Promise<LateFiling[]> {
+export function fetchRecentLateFilings(ciks?: string[], sinceDays = RECENT_DAYS): Promise<LateFiling[]> {
   return fetchRecentScoped<LateFiling>(
     "late_filings",
     "cik, ticker, accession_number, nt_form, subject_form, period, reason_excerpt, filed_at",
@@ -640,13 +757,20 @@ export async function queueWatchlist(c: { cik: string; ticker: string; name: str
   return true;
 }
 
+// Realtime accepts at most 100 values in an `in` filter; past that the caller's own
+// watchlist check does the narrowing.
+function cikFilter(ciks: string[]): { filter?: string } {
+  return ciks.length <= 100 ? { filter: `cik=in.(${ciks.join(",")})` } : {};
+}
+
 // Realtime: prepend newly-inserted filings to the live feed.
-export function subscribeFilings(onInsert: (f: Filing) => void): () => void {
+export function subscribeFilings(ciks: string[], onInsert: (f: Filing) => void): () => void {
+  if (!ciks.length) return () => {};
   const channel = supabase
     .channel("filings-feed")
     .on(
       "postgres_changes",
-      { event: "INSERT", schema: "public", table: "filings" },
+      { event: "INSERT", schema: "public", table: "filings", ...cikFilter(ciks) },
       (payload) => onInsert(payload.new as Filing),
     )
     .subscribe();
@@ -657,12 +781,13 @@ export function subscribeFilings(onInsert: (f: Filing) => void): () => void {
 // genuinely new rows (the backend upsert re-writes existing headlines as UPDATEs,
 // which don't emit an INSERT), so the view shows only the latest as it lands.
 // Requires company_news in the supabase_realtime publication (see schema.sql).
-export function subscribeNews(onInsert: (n: NewsItem) => void): () => void {
+export function subscribeNews(ciks: string[], onInsert: (n: NewsItem) => void): () => void {
+  if (!ciks.length) return () => {};
   const channel = supabase
     .channel("company-news-feed")
     .on(
       "postgres_changes",
-      { event: "INSERT", schema: "public", table: "company_news" },
+      { event: "INSERT", schema: "public", table: "company_news", ...cikFilter(ciks) },
       (payload) => onInsert(payload.new as NewsItem),
     )
     .subscribe();

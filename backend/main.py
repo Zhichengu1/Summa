@@ -311,7 +311,7 @@ def process(company: WatchedCompany, datasets: dict[str, str], *, force: bool = 
     if (force or "institutional" not in datasets) and _run_optional(institutional_extractor, "ingest_institutional", cik, ticker): new_state["institutional"] = stamp
     if due("prices")        and _run_optional(price_ingest,            "ingest_prices",        cik, ticker): new_state["prices"] = stamp
     # Options runs AFTER prices: its realized-vol yardstick reads daily_prices.
-    if due("options")       and _run_optional(options_ingest,          "ingest_options",       cik, ticker): new_state["options"] = stamp
+    if options_ingest is not None and options_ingest.ENABLED and due("options") and _run_optional(options_ingest,          "ingest_options",       cik, ticker): new_state["options"] = stamp
     if due("news")          and _run_optional(news_ingest,             "ingest_news",          cik, ticker, name): new_state["news"] = stamp
     if due("reference")     and _run_optional(reference_ingest,        "ingest_profile",       cik, ticker): new_state["reference"] = stamp
     # Phase 2 input: distil canonical themes from any NEW 10-K/10-Q narrative

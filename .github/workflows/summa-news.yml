@@ -19,7 +19,9 @@ name: summa-news
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    # Hourly, off the top of the hour. Every 5 minutes could use most of Supabase's free 5 GB
+    # monthly egress on duplicate checks alone, and GitHub ran only about 3 a day anyway.
+    - cron: "17 * * * *"
   workflow_dispatch: {}
 
 concurrency:

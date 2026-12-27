@@ -4,7 +4,7 @@
 // Caveat: `sharesOut` uses weighted-average DILUTED shares (the only share count
 // reliably in the XBRL income statement), a close proxy for shares outstanding —
 // good enough for an order-of-magnitude market cap / P/E, not a precise float.
-import { seriesFor, METRICS } from "./fundamentals";
+import { seriesFor, trailing12m, METRICS } from "./fundamentals";
 import { derivePriceKpis } from "./prices";
 import type { FinancialFact, DailyPrice } from "../types";
 
@@ -23,13 +23,6 @@ const EMPTY: Valuation = {
   marketCap: null, peTTM: null, psTTM: null,
 };
 
-/** Sum the trailing `n` quarterly values of a metric (most-recent last). */
-function ttm(facts: FinancialFact[], match: (f: FinancialFact) => boolean, n = 4): number | null {
-  const s = seriesFor(facts, "income", "quarterly", match);
-  if (s.length < n) return null;
-  return s.slice(-n).reduce((sum, p) => sum + p.value, 0);
-}
-
 /** Latest value of a metric in either period type (most-recent wins). */
 function latest(facts: FinancialFact[], match: (f: FinancialFact) => boolean): number | null {
   const q = seriesFor(facts, "income", "quarterly", match);
@@ -43,8 +36,8 @@ export function deriveValuation(facts: FinancialFact[], prices: DailyPrice[]): V
   if (!facts.length) return EMPTY;
   const lastClose = derivePriceKpis(prices).last;
   const sharesOut = latest(facts, METRICS.sharesOutstanding);
-  const epsTTM = ttm(facts, METRICS.epsDiluted);
-  const revenueTTM = ttm(facts, METRICS.revenue);
+  const epsTTM = trailing12m(facts, METRICS.epsDiluted);
+  const revenueTTM = trailing12m(facts, METRICS.revenue);
 
   const marketCap = lastClose != null && sharesOut != null ? lastClose * sharesOut : null;
   const peTTM = lastClose != null && epsTTM != null && epsTTM > 0 ? lastClose / epsTTM : null;

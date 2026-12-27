@@ -1227,6 +1227,52 @@ def notify_cot_report(report_date: str,
         logger.exception("Discord COT webhook post failed")
 
 
+# ── Board topics (ingest/board_topics_ingest.py) ────────────────────────────
+
+_BOARD_COLOR = 0x8B_5C_F6
+_BOARD_MAX_TOPICS = 8
+
+
+def _board_line(t: dict[str, Any]) -> str:
+    """One topic: new threads in 24h, the usual daily number, and its busiest threads."""
+    usual = "" if t["average"] is None else f" · usually {t['average']:.1f} a day"
+    line = f"{'🔺 ' if t['rising'] else ''}**{t['label']}** · {t['threads']} new thread{'s' if t['threads'] != 1 else ''}{usual}"
+    for r in t["top"]:
+        link = _safe_link(r["url"])
+        if link:
+            line += f"\n└ [{_label(r['title'], 90)}]({link}) · {r['replies']} replies"
+    return line
+
+
+def notify_board_topics(topics: list[dict[str, Any]]) -> None:
+    """Post ONE daily digest of economy topics on 4chan's /biz/, rising topics first.
+
+    Posts to DISCORD_BOARDS_WEBHOOK_URL when set, else the shared DISCORD_WEBHOOK_URL.
+    No-op without a webhook or topics; fail-soft.
+    """
+    webhook = os.environ.get("DISCORD_BOARDS_WEBHOOK_URL") or os.environ.get("DISCORD_WEBHOOK_URL")
+    if not webhook or not topics:
+        return
+    try:
+        import requests
+    except ImportError:
+        logger.warning("requests not installed — skipping Discord board digest")
+        return
+    embed = {
+        "title": "Economy talk on message boards · last 24 hours",
+        "description": _join_fit([_board_line(t) for t in topics[:_BOARD_MAX_TOPICS]], 3800),
+        "color": _BOARD_COLOR,
+        "footer": {"text": "Source: 4chan /biz/ (boards.4chan.org/biz). Anonymous and unverified: shows what people "
+                           "discuss, not what is true. 🔺 = at least twice the usual number."},
+    }
+    try:
+        resp = requests.post(webhook, json={"embeds": [embed], "allowed_mentions": {"parse": []}}, timeout=10)
+        if resp.status_code >= 300:
+            logger.warning("Discord board digest returned %s: %s", resp.status_code, resp.text[:200])
+    except requests.RequestException:
+        logger.exception("Discord board digest post failed")
+
+
 # ── Dip watch (ingest/dip_watch.py) ─────────────────────────────────────────
 
 _DIP_COLOR = 0xF0_52_52  # red — matches the bearish news batch

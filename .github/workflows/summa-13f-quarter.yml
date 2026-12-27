@@ -13,11 +13,14 @@ on:
   schedule:
     # 08:00 UTC on the 16th of Feb/May/Aug/Nov — the day after each 13F deadline.
     - cron: "0 8 16 2,5,8,11 *"
+    # Monthly re-read: managers amend old quarters months later (restatements, positions
+    # released from confidential treatment).
+    - cron: "0 8 2 * *"
   workflow_dispatch:
     inputs:
       quarters:
         description: "How many recent filing quarters to (re)load"
-        default: "2"
+        default: "4"
 
 concurrency:
   group: summa-13f-quarter
@@ -35,7 +38,7 @@ env:
 jobs:
   backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 15        # fetching ~50 managers x N quarters from EDGAR
+    timeout-minutes: 60        # fetching ~50 managers x N quarters from EDGAR
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
@@ -56,5 +59,6 @@ jobs:
           SUPABASE_KEY:   ${{ secrets.SUPABASE_KEY }}
           EDGAR_IDENTITY: ${{ secrets.EDGAR_IDENTITY }}
           # SEC fair-access throttle (default 9 in edgartools; set explicitly).
-          EDGAR_RATE_LIMIT_PER_SEC: "9"
-        run: python -m tools.backfill_manager_quarters --quarters ${{ github.event.inputs.quarters || '2' }}
+          # Shared with summa-pipeline (5): SEC's 10/s ceiling covers all machines together.
+          EDGAR_RATE_LIMIT_PER_SEC: "4"
+        run: python -m tools.backfill_manager_quarters --quarters ${{ github.event.inputs.quarters || '4' }}

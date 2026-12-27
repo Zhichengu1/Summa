@@ -3,6 +3,7 @@
 // bundled SEC index (~all US public companies) client-side and lets the user add
 // any of them to the watchlist (which queues backend ingestion). The search runs
 // ~350ms after typing pauses so partial words don't flash partial matches.
+import { SourceNote } from "../components/SourceNote";
 import { useEffect, useMemo, useState } from "react";
 
 import { DataTable, type Column } from "../components/DataTable";
@@ -70,6 +71,7 @@ export function SearchPage({
           {secIndex.length.toLocaleString()} US public companies · search any ticker or name and add it to your watchlist to ingest its filings.
         </div>
       </div>
+      <SourceNote of={["secIndex"]} />
       <div className="toggle-row">
         <SearchField value={q} onChange={setQ} placeholder="Search ticker or company name…" width={360} autoFocus />
       </div>

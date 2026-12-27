@@ -19,9 +19,8 @@ with bid/ask, volume, open interest, IV and greeks — the exchange's own data.
 (yfinance's option_chain needs a request per expiry and carries no greeks.)
 The same host's `_VIX.json` gives the volatility regime, fetched once per run.
 
-Best-effort by contract, like price_ingest: any failure (CBOE down, no listed
-options, malformed payload) logs and returns 0 without raising, so an options
-hiccup never breaks the SEC ingest. Companies with no options simply never get
+A failed fetch raises, so main._run_optional logs it and does NOT mark the dataset as
+refreshed; swallowing it here hid a five-week outage in 2026. The SEC ingest carries on. Companies with no options simply never get
 a row and the UI omits them.
 """
 
@@ -29,6 +28,7 @@ import datetime as _dt
 import json
 import logging
 import math
+import os
 import time
 import urllib.error
 import urllib.request
@@ -37,6 +37,11 @@ from typing import Any
 import db
 
 logger = logging.getLogger(__name__)
+
+# Off since 2026-11-20: Cboe blocks automated access to this feed (HTTP 403). Do not work
+# around the block by imitating a browser. Set OPTIONS_ENABLED=1 only if access is granted
+# or the URLs below point at a licensed source.
+ENABLED = os.environ.get("OPTIONS_ENABLED", "0") == "1"
 
 _CHAIN_URL = "https://cdn.cboe.com/api/global/delayed_quotes/options/{symbol}.json"
 _VIX_URL = "https://cdn.cboe.com/api/global/delayed_quotes/quotes/_VIX.json"
@@ -82,13 +87,11 @@ def _fetch_json(url: str, label: str) -> dict[str, Any] | None:
             if exc.code == 404:  # no listed options for this underlying — not an error
                 logger.info("  options: no chain listed for %s", label)
                 return None
-            if attempt == _MAX_ATTEMPTS:
-                logger.warning("  options: HTTP %s for %s", exc.code, label)
-                return None
+            if exc.code in (401, 403) or attempt == _MAX_ATTEMPTS:
+                raise RuntimeError(f"options source refused {label}: HTTP {exc.code}") from exc
         except (urllib.error.URLError, TimeoutError, ValueError):
             if attempt == _MAX_ATTEMPTS:
-                logger.exception("  options: fetch failed for %s after %d attempts", label, attempt)
-                return None
+                raise
         time.sleep(2 ** (attempt - 1))  # 1s, 2s backoff
     return None
 
@@ -445,7 +448,7 @@ def build_snapshot(payload: dict[str, Any], closes: list[float],
 
 
 def ingest_options(cik: str, ticker: str) -> int:
-    """Snapshot one company's options chain into `options_snapshots`. Never raises."""
+    """Snapshot one company's options chain into `options_snapshots`. Raises if the source refuses."""
     if not ticker:
         return 0
     payload = _fetch_json(_CHAIN_URL.format(symbol=_cboe_symbol(ticker)), ticker)

@@ -10,6 +10,7 @@
 // row opens a detail panel with the full spec-vs-commercial history and the
 // interpretation. Positioning is a condition, not a timing trigger — pair it
 // with a catalyst before acting.
+import { SourceNote } from "../components/SourceNote";
 import { useEffect, useMemo, useState } from "react";
 
 import { DataTable, type Column } from "../components/DataTable";
@@ -221,6 +222,7 @@ export function CotPage() {
           (≥90 crowded long · ≤10 crowded short) · published Fridays ~3:30pm ET with Tuesday&apos;s data · click a market for its full history
         </div>
       </div>
+      <SourceNote of={["cot"]} calc="The COT index is calculated by Summa" asOf={reportDate} maxAgeDays={14} />
 
       <div className="toggle-row">
         <button className={`chip${group === null ? " active" : ""}`} onClick={() => setGroup(null)}>All</button>
@@ -263,7 +265,7 @@ export function CotPage() {
       </div>
 
       {takeaways.length > 0 && (
-        <div style={{ background: "var(--bg-1)", border: "1px solid var(--border-1)", borderRadius: 10, padding: "12px 16px", marginBottom: 16 }}>
+        <div style={{ borderTop: "1px solid var(--border-1)", padding: "12px 0", marginBottom: 16 }}>
           <div style={{ fontWeight: 700, marginBottom: 8 }}>This week&apos;s key reads</div>
           <div style={{ display: "grid", gap: 6 }}>
             {takeaways.map((t) => (
@@ -288,7 +290,7 @@ export function CotPage() {
         onRowClick={(m) => setDetailCode((c) => (c === m.code ? null : m.code))}
       />
 
-      <div style={{ background: "var(--bg-1)", border: "1px solid var(--border-1)", borderRadius: 10, padding: "12px 16px", marginTop: 16, fontSize: 12.5, color: "var(--fg-2)", lineHeight: 1.55 }}>
+      <div style={{ borderTop: "1px solid var(--border-1)", padding: "12px 0", marginTop: 16, fontSize: 12.5, color: "var(--fg-2)", lineHeight: 1.55 }}>
         <div style={{ fontWeight: 700, color: "var(--fg-1)", marginBottom: 4 }}>How to act on this</div>
         <b>Crowded extremes are contrarian conditions, not sell/buy buttons</b> — a market can stay crowded for
         months while trending. The strong pattern: a crowded reading <i>plus</i> a catalyst (a Fed decision, earnings,

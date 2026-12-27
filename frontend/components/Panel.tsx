@@ -4,7 +4,7 @@
 import type { ReactNode } from "react";
 
 export function Panel({
-  title, count, sub, actions, children, className, flush = false,
+  title, count, sub, actions, children, className, flush = false, source,
 }: {
   title: ReactNode;
   count?: number | string;
@@ -14,6 +14,8 @@ export function Panel({
   className?: string;
   /** Body has no padding (for tables / lists that draw their own rows). */
   flush?: boolean;
+  /** Where the section's data comes from (a SourceNote), shown under the body. */
+  source?: ReactNode;
 }) {
   return (
     <section className={`panel${className ? ` ${className}` : ""}`}>
@@ -28,6 +30,7 @@ export function Panel({
         {actions && <div className="panel-actions">{actions}</div>}
       </header>
       <div className={`panel-body${flush ? " flush" : ""}`}>{children}</div>
+      {source}
     </section>
   );
 }

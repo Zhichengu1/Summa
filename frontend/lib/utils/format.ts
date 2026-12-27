@@ -25,7 +25,9 @@ export function fmtPct(v: number | null | undefined, digits = 1): string {
 
 export function fmtDelta(v: number | null | undefined, digits = 1): string {
   if (v == null || Number.isNaN(v)) return "—";
-  return `${v > 0 ? "+" : ""}${v.toFixed(digits)}%`;
+  const s = v.toFixed(digits);
+  if (Number(s) === 0) return `${(0).toFixed(digits)}%`;
+  return `${v > 0 ? "+" : ""}${s}%`;
 }
 
 export function fmtDate(iso: string | null | undefined, opts?: { utc?: boolean }): string {
@@ -43,9 +45,9 @@ export function fmtDate(iso: string | null | undefined, opts?: { utc?: boolean }
 export function fmtPeriodLabel(iso: string, periodType: "annual" | "quarterly"): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  if (periodType === "annual") return `FY${d.getFullYear()}`;
-  const q = Math.floor(d.getMonth() / 3) + 1;
-  return `Q${q} '${String(d.getFullYear()).slice(2)}`;
+  if (periodType === "annual") return `FY${d.getUTCFullYear()}`;
+  // The month the quarter ended: fiscal quarter numbers differ from company to company.
+  return `${d.toLocaleDateString("en-US", { month: "short", timeZone: "UTC" })} '${String(d.getUTCFullYear()).slice(2)}`;
 }
 
 export function elapsed(iso: string | null | undefined): string {

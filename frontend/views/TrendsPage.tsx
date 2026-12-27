@@ -18,6 +18,7 @@
 // Coverage honesty: the watchlist is not the market. Every share is quoted
 // against the number of companies that actually reported that quarter, and a
 // quarter with too few reporters is badged "thin" instead of quietly rendered.
+import { SourceNote } from "../components/SourceNote";
 import { useEffect, useMemo, useState } from "react";
 
 import { DataTable, type Column } from "../components/DataTable";
@@ -269,6 +270,7 @@ export function TrendsPage({ onCompany }: { onCompany: (cik: string) => void }) 
           {activePeriod ? ` ${quarterLabel(activePeriod)}` : ""} · click a theme for its history
         </div>
       </div>
+      <SourceNote of={["financials"]} calc="Themes, stages and capital shares are Summa estimates, not company figures" />
 
       <div className="toggle-row">
         <button className={`chip${category === null ? " active" : ""}`} onClick={() => setCategory(null)}>All</button>
@@ -321,7 +323,7 @@ export function TrendsPage({ onCompany }: { onCompany: (cik: string) => void }) 
       </div>
 
       {pick && (
-        <div style={{ background: "var(--bg-1)", border: "1px solid var(--border-1)", borderRadius: 10, padding: "12px 16px", marginBottom: 16 }}>
+        <div style={{ borderTop: "1px solid var(--border-1)", padding: "12px 0", marginBottom: 16 }}>
           <div style={{ fontWeight: 700, marginBottom: 6 }}>Next trend</div>
           <div style={{ fontSize: 12.5, lineHeight: 1.55, color: "var(--fg-2)" }}>
             <span onClick={() => setDetailKey(pick.key)}
@@ -357,7 +359,7 @@ export function TrendsPage({ onCompany }: { onCompany: (cik: string) => void }) 
         </div>
       )}
 
-      <div style={{ background: "var(--bg-1)", border: "1px solid var(--border-1)", borderRadius: 10, padding: "12px 16px", marginTop: 16, fontSize: 12.5, color: "var(--fg-2)", lineHeight: 1.55 }}>
+      <div style={{ borderTop: "1px solid var(--border-1)", padding: "12px 0", marginTop: 16, fontSize: 12.5, color: "var(--fg-2)", lineHeight: 1.55 }}>
         <div style={{ fontWeight: 700, color: "var(--fg-1)", marginBottom: 4 }}>How to read this</div>
         <b>Breadth is talk; capital is commitment.</b> Language is free, so a theme every company suddenly
         mentions may be nothing more than the quarter&apos;s vocabulary. The pairing is the signal: breadth

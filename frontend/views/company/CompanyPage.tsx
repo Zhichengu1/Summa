@@ -89,17 +89,16 @@ export function CompanyPage({
     return { close: last.close!, chg, asOf: last.date };
   }, [aux.prices]);
 
-  // Each tab carries a one-line description (tooltip) so the eight deep dives are
-  // self-explanatory before they are opened.
+  // Each tab carries a one-line description (tooltip). Strategy (10-K theme language)
+  // is not listed: it changes quarterly at most. Its URL still works.
   const TABS: { key: CompanyTab; label: string; desc: string }[] = useMemo(() => [
-    { key: "overview",      label: "Overview",     desc: "Health check, headline numbers, what just happened and where it's heading" },
-    { key: "strategy",      label: "Strategy",     desc: "What the company says it is investing in, from its own 10-K/10-Q language" },
-    { key: "fundamentals",  label: "Fundamentals", desc: "Income statement, balance sheet and cash-flow trends" },
-    { key: "peers",         label: "Peers",        desc: "Side-by-side comparison with the other companies you follow" },
+    { key: "overview",      label: "Overview",     desc: "Price trend, what just happened, and business health" },
+    { key: "fundamentals",  label: "Fundamentals", desc: "Latest income statement, balance sheet and cash flow" },
     { key: "ownership",     label: "Ownership",    desc: "Insider trades, institutional holders and large-stake filings" },
-    { key: "catalysts",     label: "Catalysts",    desc: "Earnings, material events, offerings and late-filing notices" },
-    { key: "filings",       label: "Filings",      desc: "Every recent SEC filing with a link to the source document" },
+    { key: "catalysts",     label: "Events",       desc: "Latest results and the last 30 days of events, with the stock's reaction" },
     { key: "news",          label: "News",         desc: "Recent headlines about this company" },
+    { key: "filings",       label: "Filings",      desc: "Every recent SEC filing with a link to the source document" },
+    { key: "peers",         label: "Peers",        desc: "Side-by-side comparison with the other companies you follow" },
   ], []);
 
   return (
@@ -115,7 +114,7 @@ export function CompanyPage({
         <div style={{ minWidth: 0 }}>
           <h1 className="page-title" style={{ fontSize: 18 }}>{name}</h1>
           <div className="page-sub" style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-            <span title="SEC Central Index Key">{ticker} · CIK {cik}</span>
+            <span>{ticker}</span>
             {profile && profile.sector !== "—" && <span className="cat-chip sector">{profile.sector}</span>}
             {profile && profile.industry !== "—" && <span className="cat-chip">{profile.industry}</span>}
           </div>
@@ -152,17 +151,15 @@ export function CompanyPage({
         </div>
       )}
 
-      <div className="tab-desc">{TABS.find((t) => t.key === tab)?.desc}</div>
-
       {/* Keyed so each tab switch gets a short fade-in; the shell above (and its
           fetched data) stays mounted, so nothing is refetched. */}
       <div key={tab} className="tab-panel" role="tabpanel">
-        {tab === "overview"     && <CompanyOverviewTab facts={facts} loading={loadingFacts} aux={aux} />}
+        {tab === "overview"     && <CompanyOverviewTab cik={cik} ticker={ticker} facts={facts} loading={loadingFacts} aux={aux} onTab={onTab} />}
         {tab === "strategy"     && <StrategyTab cik={cik} ticker={ticker} facts={facts} loading={loadingFacts} />}
-        {tab === "fundamentals" && <FundamentalsTab facts={facts} loading={loadingFacts} />}
+        {tab === "fundamentals" && <FundamentalsTab facts={facts} loading={loadingFacts} cik={cik} filings={aux.filings} />}
         {tab === "peers"        && <PeersTab cik={cik} peers={companies} />}
-        {tab === "ownership"    && <OwnershipTab aux={aux} />}
-        {tab === "catalysts"    && <CatalystsTab aux={aux} />}
+        {tab === "ownership"    && <OwnershipTab aux={aux} cik={cik} />}
+        {tab === "catalysts"    && <CatalystsTab aux={aux} facts={facts} cik={cik} ticker={ticker} />}
         {tab === "filings"      && <FilingsTab aux={aux} />}
         {tab === "news"         && <NewsTab aux={aux} ticker={ticker} />}
       </div>

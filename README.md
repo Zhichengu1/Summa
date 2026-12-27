@@ -23,7 +23,7 @@
 
 ### 1. The SEC data warehouse (Phase 1 — ✅ shipped)
 
-A GitHub Actions cron runs `backend/main.py` every 10 minutes. For each due company it pulls:
+A GitHub Actions cron runs `backend/main.py` twice an hour. For each due company it pulls:
 
 | Dataset | Table | Source |
 |---|---|---|
@@ -51,7 +51,7 @@ changes.
 
 - **Company news** — Google News RSS per company, scored by a composite catalyst model
   (event × source × fundamentals × directness × price move), stored only above an importance
-  floor. A dedicated `summa-news` workflow polls every 5 minutes, so effective latency is ~5 min.
+  floor. A dedicated `summa-news` workflow polls hourly.
 - **Market movers** — a curated global feed (Fed press/speeches/testimony · BEA · SEC · FDA ·
   FTC · CFTC · White House executive actions · PR Newswire), importance-filtered into
   `market_news` and surfaced as the dashboard's "Top Intelligence" feed.
@@ -245,8 +245,8 @@ point-in-time data, explainable signals — compounding for a lifetime.
 ```
 GitHub Actions (cron, free)                Supabase (Postgres, free)         Cloudflare Pages (free)
 ┌──────────────────────────────┐          ┌─────────────────────────┐       ┌──────────────────────┐
-│ summa-pipeline   */10 min    │  service │  20+ warehouse tables   │ anon  │  Next.js 14 static   │
-│ summa-news       */5  min    │  role    │  (RLS: anon SELECT;     │ key   │  export dashboard    │
+│ summa-pipeline   2x hour     │  service │  20+ warehouse tables   │ anon  │  Next.js 14 static   │
+│ summa-news       hourly      │  role    │  (RLS: anon SELECT;     │ key   │  export dashboard    │
 │ summa-brief      weekday am  ├─────────▶│  watchlist SELECT+INSERT│──────▶│  + Supabase Realtime │
 │ summa-reddit     daily+intra │  writes  │  from the UI only)      │ reads │  live filings feed   │
 │ summa-cleanup    monthly     │          └─────────────────────────┘       └──────────────────────┘

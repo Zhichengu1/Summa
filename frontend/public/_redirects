@@ -2,6 +2,7 @@
 # Serve the page (200 rewrite to "/", the canonical form of /index.html — Pages turns
 # a literal /index.html target into a 308) for every app route so deep links and
 # reloads work. Rules are explicit (not /*) so static assets and 404.html are untouched.
+/discover    /  200
 /feed        /  200
 /news        /  200
 /calendar    /  200
@@ -12,6 +13,7 @@
 /ipos        /  200
 /congress    /  200
 /reddit      /  200
+/boards      /  200
 /cot         /  200
 /guide       /  200
 /company/*   /  200

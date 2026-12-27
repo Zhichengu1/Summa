@@ -209,6 +209,20 @@ export type MarketNews = {
   published_at: string | null;
 };
 
+// One economy-related message-board thread (backend ingest/board_topics_ingest.py →
+// board_threads). Anonymous and unverified; the post text itself is never stored.
+export type BoardThread = {
+  board: string;
+  thread_no: number;
+  created_at: string;
+  last_reply_at: string | null;
+  title: string | null;         // null = withheld (offensive)
+  topics: string[];             // keys of BOARD_TOPICS
+  replies: number;
+  url: string;
+  first_seen_at: string;
+};
+
 // One row per (day, ticker) in the daily Reddit most-discussed snapshot (backend
 // ingest/reddit_trends_ingest.py → reddit_trends). GLOBAL market buzz, not
 // watchlist-scoped; ~30-day rolling window. Powers the Reddit Buzz view.
@@ -245,6 +259,9 @@ export type RedditTrend = {
 // ingest/congress_trades_ingest.py → congress_trades, from the normalized
 // House PTR + Senate eFD feeds). GLOBAL, not watchlist-scoped; only tickered
 // trades are stored. Powers the Congress view's consensus buys/sells.
+/** The few fields the Discover page needs from a purchase by a member of Congress. */
+export type CongressBuy = { ticker: string; filer_id: string | null; filer_name: string | null; transaction_date: string; filing_date: string };
+
 export type CongressTrade = {
   id: string;
   branch: string | null;            // 'congress' | 'executive'
@@ -462,7 +479,7 @@ export type PeriodType = "annual" | "quarterly";
 // ─── View routing ───────────────────────────────────────────────────────────────
 // The top-level dashboard view and the per-company tab. Shared by the root Page,
 // the Sidebar, and CompanyPage so the hash router and the components agree.
-export type MainView = "overview" | "search" | "feed" | "news" | "calendar" | "managers" | "ipos" | "reddit" | "congress" | "cot" | "options" | "trends" | "guide" | "company";
+export type MainView = "overview" | "discover" | "search" | "feed" | "news" | "calendar" | "managers" | "ipos" | "reddit" | "boards" | "congress" | "cot" | "options" | "trends" | "guide" | "company";
 export type CompanyTab = "overview" | "strategy" | "fundamentals" | "peers" | "ownership" | "catalysts" | "filings" | "news";
 
 // ─── Reference data (backend-populated; read once per session) ──────────────────

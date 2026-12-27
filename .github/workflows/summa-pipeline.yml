@@ -8,7 +8,8 @@ name: summa-pipeline
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    # Twice an hour: datasets refresh every 6h or slower, so more runs only add load.
+    - cron: "7,37 * * * *"
   workflow_dispatch: {}   # allow manual "Run workflow" from the Actions tab
 
 concurrency:
@@ -51,7 +52,9 @@ jobs:
           # SEC fair-access throttle. edgartools reads this at import time and
           # defaults to 9 (SEC's ~10 req/s ceiling); set explicitly so the limit
           # is documented and survives a future change to the library default.
-          EDGAR_RATE_LIMIT_PER_SEC: "9"
+          # SEC counts one user across all machines, so this and summa-13f-quarter (4) stay
+          # under 10 together when they overlap.
+          EDGAR_RATE_LIMIT_PER_SEC: "5"
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           # Match summa-news.yml: alert company headlines at the UI's "important"
           # floor (3), not just Notable+ catalysts (code default 6).

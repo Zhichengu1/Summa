@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 import db
+from ingest.polite_fetch import SourceRefused, polite_open
 from ingest.sic_map import sic_label
 
 try:
@@ -128,8 +129,10 @@ def _get_json(url: str, attempts: int = _MAX_ATTEMPTS, timeout: int = _TIMEOUT,
     for attempt in range(1, attempts + 1):
         try:
             req = urllib.request.Request(url, headers=headers or _HEADERS)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+            with polite_open(req, timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
+        except SourceRefused:
+            return None
         except (urllib.error.URLError, TimeoutError, ValueError):
             if attempt == attempts:
                 return None
@@ -211,6 +214,8 @@ def _price_context(tickers: list[str], budget_s: float = 25) -> dict[str, dict[s
     the day's snapshot rows; the rest is display-only.
     """
     out: dict[str, dict[str, Any]] = {}
+    watched = _watchlist_tickers()   # only watchlist stocks are priced, to keep Yahoo requests few
+    tickers = [t for t in tickers if t in watched]
     deadline = time.monotonic() + budget_s  # wall-clock budget for the whole pass
     for t in tickers:
         if time.monotonic() > deadline:
@@ -375,6 +380,7 @@ def _find_value_picks(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return picks[:_VALUE_N]
 
 
+@lru_cache(maxsize=1)
 def _watchlist_tickers() -> set[str]:
     """Tickers on the active Summa watchlist (starred in the digest). Fail-soft."""
     try:
@@ -426,7 +432,10 @@ def ingest_reddit_trends_global(force_digest: bool = False) -> int:
 
     trend_date = _dt.datetime.now(_dt.timezone.utc).date().isoformat()
     full_ranking = rows  # whole fetched board — the rising scan looks past the stored top
-    rows = rows[:_STORE_N]
+    watched_now = _watchlist_tickers()   # watchlist stocks are kept even below the stored top
+    rows = rows[:_STORE_N] + [r for r in rows[_STORE_N:] if r["ticker"] in watched_now]
+    # Fast climbers from below the stored top too, so the Discover page can show new names.
+    rows += _find_rising(full_ranking, {r["ticker"] for r in rows})
     for r in rows:
         r["trend_date"] = trend_date
 
@@ -442,7 +451,7 @@ def ingest_reddit_trends_global(force_digest: bool = False) -> int:
     # rows, curated profiles, or SEC SIC. Fail-soft: an unlabelled ticker is
     # stored anyway and picked up on a later run.
     try:
-        labels = _industry_labels([r["ticker"] for r in rows])
+        labels = _industry_labels([r["ticker"] for r in rows if r["ticker"] in watched_now])
         for r in rows:
             sector, industry = labels.get(r["ticker"], (None, None))
             if sector:

@@ -2,10 +2,11 @@
 // Peers tab — compares the active company against the rest of the watchlist on a
 // few headline metrics (revenue YoY, net margin, P/E, P/S, market cap) plus the
 // watchlist median for each. Valuation uses a diluted-share proxy.
+import { SourceNote } from "../../components/SourceNote";
 import { useEffect, useMemo, useState } from "react";
 
 import { DataTable, type Column } from "../../components/DataTable";
-import { seriesFor, METRICS } from "../../lib/domain/fundamentals";
+import { latestYoY, seriesFor, METRICS } from "../../lib/domain/fundamentals";
 import { fetchIncomeFactsForCiks, fetchRecentPrices } from "../../lib/data/data";
 import { deriveValuation } from "../../lib/domain/valuation";
 import { fmtUSD, fmtNum, fmtPct, fmtDelta } from "../../lib/utils/format";
@@ -43,8 +44,7 @@ export function PeersTab({ cik, peers }: { cik: string; peers: Company[] }) {
       const ff = factsBy.get(c.cik) ?? [];
       const rev = seriesFor(ff, "income", "quarterly", METRICS.revenue);
       const ni  = seriesFor(ff, "income", "quarterly", METRICS.netIncome);
-      const revG = rev.length >= 5 && rev[rev.length - 5].value
-        ? ((rev[rev.length - 1].value - rev[rev.length - 5].value) / Math.abs(rev[rev.length - 5].value)) * 100 : null;
+      const revG = latestYoY(rev);
       const r = rev.at(-1)?.value, n = ni.at(-1)?.value;
       const netMargin = r && n != null ? (n / r) * 100 : null;
       const val = deriveValuation(ff, pxBy.get(c.cik) ?? []);
@@ -88,6 +88,7 @@ export function PeersTab({ cik, peers }: { cik: string; peers: Company[] }) {
         The active company (◂) vs your watchlist. Median — Rev YoY {med.revG != null ? fmtDelta(med.revG) : "—"} · Net margin {med.netMargin != null ? fmtPct(med.netMargin) : "—"} · P/E {med.pe != null ? fmtNum(med.pe, 1) : "—"} · P/S {med.ps != null ? fmtNum(med.ps, 1) : "—"}. Valuation uses a diluted-share proxy.
       </div>
       <DataTable columns={cols} rows={rows} rowKey={(r) => r.cik} initialSort={{ key: "mcap", dir: "desc" }} empty="No peer data." />
+      <SourceNote of={["financials", "prices"]} calc="Ratios and medians are calculated by Summa" />
     </div>
   );
 }

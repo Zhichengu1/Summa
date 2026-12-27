@@ -109,8 +109,8 @@ export function ComboChart({
           tickFormatter={(v) => `${v}%`} width={40} />
         <Tooltip cursor={CURSOR_FILL} content={<ChartTip fmt={fmtSmart} />} />
         <Legend wrapperStyle={legendStyle} onClick={(o) => toggle(o.dataKey)} />
-        <Bar yAxisId="l" dataKey={barKey} name={barName} hide={isHidden(barKey)} fill={ACCENT} fillOpacity={0.7} radius={[2, 2, 0, 0]} />
-        <Line yAxisId="r" dataKey={lineKey} name={lineName} hide={isHidden(lineKey)} stroke="#d97706" strokeWidth={1.5} dot={false} activeDot={{ r: 4 }} connectNulls />
+        <Bar isAnimationActive={false} yAxisId="l" dataKey={barKey} name={barName} hide={isHidden(barKey)} fill={ACCENT} fillOpacity={0.7} radius={[2, 2, 0, 0]} />
+        <Line isAnimationActive={false} yAxisId="r" dataKey={lineKey} name={lineName} hide={isHidden(lineKey)} stroke="#d97706" strokeWidth={1.5} dot={false} activeDot={{ r: 4 }} connectNulls />
       </ComposedChart>
     </ChartFrame>
   );
@@ -130,7 +130,7 @@ export function MultiLineChart({
         <Tooltip cursor={CURSOR_LINE} content={<ChartTip fmt={fmtPctVal} />} />
         <Legend wrapperStyle={legendStyle} onClick={(o) => toggle(o.dataKey)} />
         {lines.map((l, i) => (
-          <Line key={l.key} dataKey={l.key} name={l.name} hide={isHidden(l.key)} stroke={SERIES[i % SERIES.length]}
+          <Line isAnimationActive={false} key={l.key} dataKey={l.key} name={l.name} hide={isHidden(l.key)} stroke={SERIES[i % SERIES.length]}
             strokeWidth={1.5} dot={false} activeDot={{ r: 4 }} connectNulls />
         ))}
       </LineChart>
@@ -149,7 +149,7 @@ export function SimpleBarChart({
         <XAxis dataKey="x" tick={AXIS} tickLine={false} axisLine={{ stroke: GRID }} />
         <YAxis tick={AXIS} tickLine={false} axisLine={false} tickFormatter={fmtTick} width={44} />
         <Tooltip cursor={CURSOR_FILL} content={<ChartTip fmt={(v) => String(fmtTick(v ?? 0))} />} />
-        <Bar dataKey={barKey} radius={[2, 2, 0, 0]}>
+        <Bar isAnimationActive={false} dataKey={barKey} radius={[2, 2, 0, 0]}>
           {data.map((d, i) => (
             <Cell key={i} fill={signed && Number(d[barKey]) < 0 ? NEG : ACCENT} fillOpacity={0.8} />
           ))}
@@ -172,8 +172,8 @@ export function PairedBarChart({
         <YAxis tick={AXIS} tickLine={false} axisLine={false} tickFormatter={fmtTick} width={44} />
         <Tooltip cursor={CURSOR_FILL} content={<ChartTip fmt={fmtMoney} />} />
         <Legend wrapperStyle={legendStyle} onClick={(o) => toggle(o.dataKey)} />
-        <Bar dataKey={keyA} name={nameA} hide={isHidden(keyA)} fill={POS} fillOpacity={0.75} radius={[2, 2, 0, 0]} />
-        <Bar dataKey={keyB} name={nameB} hide={isHidden(keyB)} fill={NEG} fillOpacity={0.7} radius={[2, 2, 0, 0]} />
+        <Bar isAnimationActive={false} dataKey={keyA} name={nameA} hide={isHidden(keyA)} fill={POS} fillOpacity={0.75} radius={[2, 2, 0, 0]} />
+        <Bar isAnimationActive={false} dataKey={keyB} name={nameB} hide={isHidden(keyB)} fill={NEG} fillOpacity={0.7} radius={[2, 2, 0, 0]} />
       </BarChart>
     </ChartFrame>
   );
@@ -189,11 +189,11 @@ export function StackedBarChart({
       <BarChart data={data} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
         <CartesianGrid stroke={GRID} strokeDasharray="2 4" vertical={false} />
         <XAxis dataKey="x" tick={AXIS} tickLine={false} axisLine={{ stroke: GRID }} />
-        <YAxis tick={AXIS} tickLine={false} axisLine={false} width={32} />
-        <Tooltip cursor={CURSOR_FILL} content={<ChartTip fmt={(v) => String(v ?? 0)} />} />
+        <YAxis tickFormatter={fmtTick} tick={AXIS} tickLine={false} axisLine={false} width={44} />
+        <Tooltip cursor={CURSOR_FILL} content={<ChartTip fmt={(v) => fmtTick(v ?? 0)} />} />
         <Legend wrapperStyle={legendStyle} onClick={(o) => toggle(o.dataKey)} />
         {keys.map((k, i) => (
-          <Bar key={k.key} dataKey={k.key} name={k.name} stackId="s" hide={isHidden(k.key)}
+          <Bar isAnimationActive={false} key={k.key} dataKey={k.key} name={k.name} stackId="s" hide={isHidden(k.key)}
             fill={SERIES[i % SERIES.length]} fillOpacity={0.8} />
         ))}
       </BarChart>
@@ -221,7 +221,7 @@ export function HorizontalBarChart({
           cursor={CURSOR_FILL}
           content={<ChartTip fmt={(v) => (unit ? `${fmtTick(v ?? 0)} ${unit}` : `$${fmtTick(v ?? 0)}`)} />}
         />
-        <Bar dataKey={barKey} fill={ACCENT} fillOpacity={0.75} radius={[0, 3, 3, 0]} />
+        <Bar isAnimationActive={false} dataKey={barKey} fill={ACCENT} fillOpacity={0.75} radius={[0, 3, 3, 0]} />
       </BarChart>
     </ChartFrame>
   );
@@ -245,7 +245,7 @@ export function CumulativeLineChart({
         <YAxis tick={AXIS} tickLine={false} axisLine={false} tickFormatter={fmtTick} width={44} />
         <Tooltip cursor={CURSOR_LINE} content={<ChartTip fmt={(v) => String(fmtTick(v ?? 0))} />} />
         {signed && <ReferenceLine y={0} stroke={GRID} strokeWidth={1} />}
-        <Area dataKey={lineKey} stroke={ACCENT} strokeWidth={1.5} fill="url(#areaGrad)" dot={false} activeDot={{ r: 4 }} connectNulls />
+        <Area isAnimationActive={false} dataKey={lineKey} stroke={ACCENT} strokeWidth={1.5} fill="url(#areaGrad)" dot={false} activeDot={{ r: 4 }} connectNulls />
       </AreaChart>
     </ChartFrame>
   );
@@ -268,9 +268,9 @@ export function PriceChart({
         <YAxis tick={AXIS} tickLine={false} axisLine={false} tickFormatter={(v) => `$${fmtTick(v)}`} width={52} domain={["auto", "auto"]} />
         <Tooltip cursor={CURSOR_LINE} content={<ChartTip fmt={fmtMoney} />} />
         <Legend wrapperStyle={legendStyle} onClick={(o) => toggle(o.dataKey)} />
-        <Line dataKey="Close" name="Close" hide={isHidden("Close")} stroke={ACCENT} strokeWidth={1.5} dot={false} connectNulls />
-        <Line dataKey="SMA50" name="50d" hide={isHidden("SMA50")} stroke="#0d9488" strokeWidth={1} dot={false} connectNulls />
-        <Line dataKey="SMA200" name="200d" hide={isHidden("SMA200")} stroke="#d97706" strokeWidth={1} dot={false} connectNulls />
+        <Line isAnimationActive={false} dataKey="Close" name="Close" hide={isHidden("Close")} stroke={ACCENT} strokeWidth={1.5} dot={false} connectNulls />
+        <Line isAnimationActive={false} dataKey="SMA50" name="50d" hide={isHidden("SMA50")} stroke="#0d9488" strokeWidth={1} dot={false} connectNulls />
+        <Line isAnimationActive={false} dataKey="SMA200" name="200d" hide={isHidden("SMA200")} stroke="#d97706" strokeWidth={1} dot={false} connectNulls />
         {(markers ?? []).map((m, i) => (
           <ReferenceDot key={i} x={m.x} y={m.y} r={3.5} fill={m.color} stroke="var(--bg-0)" strokeWidth={1} ifOverflow="extendDomain" />
         ))}
@@ -297,7 +297,7 @@ export function NetPositionChart({
         <Legend wrapperStyle={legendStyle} onClick={(o) => toggle(o.dataKey)} />
         <ReferenceLine y={0} stroke={GRID} strokeWidth={1} />
         {lines.map((l, i) => (
-          <Line key={l.key} dataKey={l.key} name={l.name} hide={isHidden(l.key)} stroke={SERIES[i % SERIES.length]}
+          <Line isAnimationActive={false} key={l.key} dataKey={l.key} name={l.name} hide={isHidden(l.key)} stroke={SERIES[i % SERIES.length]}
             strokeWidth={1.5} dot={false} activeDot={{ r: 4 }} connectNulls />
         ))}
       </LineChart>
@@ -319,7 +319,7 @@ export function DivergingBarChart({
           content={<ChartTip fmt={(v) => `${(v ?? 0) >= 0 ? "Bought " : "Sold "}$${fmtTick(Math.abs(v ?? 0))}`} />}
         />
         <ReferenceLine y={0} stroke={GRID} strokeWidth={1} />
-        <Bar dataKey={barKey} radius={[2, 2, 0, 0]}>
+        <Bar isAnimationActive={false} dataKey={barKey} radius={[2, 2, 0, 0]}>
           {data.map((d, i) => (
             <Cell key={i} fill={Number(d[barKey]) >= 0 ? POS : NEG} fillOpacity={0.8} />
           ))}

@@ -1,18 +1,10 @@
-"""Dip watch — daily price-drop detector for Reddit-trending names + big tech → Discord.
+"""Dip watch — daily price-drop detector for watchlist stocks → Discord.
 
 A GLOBAL pass run once per weekday after the US close by summa-dips.yml via
-`python -m tools.dip_watch`. It answers "did anything the crowd is talking about
-(or a big tech name) just drop hard — and what is Reddit saying about it?"
+`python -m tools.dip_watch`. It answers "did anything on the watchlist
+just drop hard — and what is Reddit saying about it?"
 
-The universe is the union of two lists:
-
-  1. REDDIT — every ticker ranked ≤ DIP_WATCH_REDDIT_RANK on any stored
-     `reddit_trends` snapshot in the last DIP_WATCH_REDDIT_DAYS days, any sector.
-     ETFs are priced (so the list's closing numbers refresh) but never alerted.
-  2. CORE — a curated list of the large-cap US tech companies on the Fortune 500
-     (Apple, Microsoft, Nvidia, …), so big tech is covered even on days Reddit
-     isn't talking about it. Fortune publishes no free/keyless feed, so the list
-     is maintained here by hand; override it with DIP_WATCH_CORE ("AAPL,MSFT,…").
+The universe is the active watchlist only (owner's rule, 2026-12: keep Yahoo requests few).
 
 Each ticker gets one keyless Yahoo chart GET (3 months of daily bars — the same
 free source price_ingest and reddit_trends_ingest use). A name is flagged when
@@ -61,8 +53,9 @@ import urllib.request
 from typing import Any
 
 import db
+from ingest.polite_fetch import SourceRefused, polite_open
 from ingest.price_ingest import _yahoo_symbol
-from ingest.reddit_trends_ingest import _DB_COLS as _REDDIT_COLS, _industry_labels
+from ingest.reddit_trends_ingest import _DB_COLS as _REDDIT_COLS, _industry_labels, _watchlist_tickers
 
 try:
     from enrichment import discord_notify
@@ -75,18 +68,7 @@ _TIMEOUT = 8
 _HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; Summa/1.0)"}
 _YAHOO_CHART = "https://query1.finance.yahoo.com/v8/finance/chart/{t}?range=3mo&interval=1d"
 
-# Large-cap US tech on the Fortune 500 (hardware, semis, software, internet
-# platforms, IT distribution/services) plus TSLA, which trades and is discussed
-# as a tech name. Hand-maintained — see module docstring.
-_DEFAULT_CORE = (
-    "AAPL,MSFT,NVDA,GOOGL,AMZN,META,TSLA,AVGO,ORCL,CRM,ADBE,AMD,INTC,QCOM,CSCO,"
-    "IBM,TXN,MU,AMAT,LRCX,KLAC,ADI,DELL,HPQ,HPE,INTU,NOW,PANW,NFLX,UBER,"
-    "WDC,CDW,JBL,SNX,ARW,ANET,PLTR,ADP,ACN,SMCI"
-)
-_CORE = [t.strip().upper() for t in os.environ.get("DIP_WATCH_CORE", _DEFAULT_CORE).split(",")
-         if t.strip()]
-
-# Reddit half of the universe: tickers ranked ≤ RANK_MAX on any snapshot in the
+# Reddit context: tickers ranked ≤ RANK_MAX on any snapshot in the
 # last LOOKBACK_DAYS days (the stored top-N is 50).
 _REDDIT_LOOKBACK_DAYS = int(os.environ.get("DIP_WATCH_REDDIT_DAYS", "3"))
 _REDDIT_RANK_MAX = int(os.environ.get("DIP_WATCH_REDDIT_RANK", "50"))
@@ -120,10 +102,12 @@ def _get_chart(ticker: str) -> dict[str, Any] | None:
     url = _YAHOO_CHART.format(t=urllib.parse.quote(_yahoo_symbol(ticker)))
     try:
         req = urllib.request.Request(url, headers=_HEADERS)
-        with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:  # noqa: S310 (fixed https host)
+        with polite_open(req, _TIMEOUT) as resp:
             payload = json.loads(resp.read().decode("utf-8", "replace"))
         results = ((payload or {}).get("chart") or {}).get("result") or []
         return results[0] if results else None
+    except SourceRefused:
+        return None
     except (urllib.error.URLError, TimeoutError, ValueError):
         return None
 
@@ -319,9 +303,10 @@ def scan_dips(dry_run: bool = False) -> int:
     `dry_run=True` logs the dips without posting or writing. Returns #dips; never raises.
     """
     reddit = _reddit_context()
-    universe = list(dict.fromkeys(sorted(reddit) + _CORE))
-    logger.info("  dip_watch: universe %d tickers (%d reddit, %d core, %d overlap)",
-                len(universe), len(reddit), len(_CORE), len(set(_CORE) & set(reddit)))
+    # Watchlist only, so Yahoo is asked about a few dozen tickers a day, not hundreds.
+    universe = sorted(_watchlist_tickers())
+    logger.info("  dip_watch: %d watchlist tickers (%d on the Reddit board)",
+                len(universe), len(set(universe) & set(reddit)))
 
     bench: dict[str, float | None] = {}
     session: _dt.date | None = None
@@ -360,7 +345,7 @@ def scan_dips(dry_run: bool = False) -> int:
         if not rule or s.get("is_etf"):
             continue
         ctx = reddit.get(t)
-        d = {**s, "ticker": t, "rule": rule, "core": t in _CORE}
+        d = {**s, "ticker": t, "rule": rule}
         if ctx:
             d.update(reddit_rank=ctx.get("rank"), mentions=ctx.get("mentions"),
                      mentions_change=ctx.get("mentions_change"), sentiment=ctx.get("sentiment"),
@@ -370,7 +355,7 @@ def scan_dips(dry_run: bool = False) -> int:
         d["crowd"], d["crowd_label"] = _crowd_read(ctx)
         dips.append(d)
 
-    # Label the dips Reddit hasn't labelled (core names off the board): stored
+    # Label the dips Reddit hasn't labelled (watchlist names off the board): stored
     # labels → curated profiles → SEC SIC, the same cheap chain the Reddit ingest uses.
     unlabelled = [d["ticker"] for d in dips if not (d.get("industry") or d.get("sector"))]
     if unlabelled:
@@ -383,7 +368,7 @@ def scan_dips(dry_run: bool = False) -> int:
         except Exception:
             logger.exception("  dip_watch: industry labelling failed")
     for d in dips:
-        b = _TECH_BENCH if (d["core"] or _is_tech(d.get("sector"), d.get("industry"))) else _BROAD_BENCH
+        b = _TECH_BENCH if _is_tech(d.get("sector"), d.get("industry")) else _BROAD_BENCH
         if bench.get(b) is not None:
             d["bench"], d["vs_bench"] = b, d["day_pct"] - bench[b]
 
