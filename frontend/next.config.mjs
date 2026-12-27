@@ -14,6 +14,9 @@ const nextConfig = {
         },
       }),
   images: { unoptimized: true },
+  // Both stop `next dev` writing an AGENTS.md into the repo.
+  agentRules: false,
+  experimental: { agentUpgrade: false },
 };
 
 export default nextConfig;

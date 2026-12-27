@@ -7,7 +7,7 @@
 
 > A SEC-filing **data warehouse** + a [13f.info](https://13f.info)-style research dashboard that
 > runs entirely on free tiers: GitHub Actions ingests every price-relevant SEC dataset via
-> [edgartools](https://github.com/dgunning/edgartools) into Supabase (Postgres), and a Next.js 14
+> [edgartools](https://github.com/dgunning/edgartools) into Supabase (Postgres), and a Next.js 16
 > static frontend renders it as dense, sortable, per-company research pages with a live filings
 > feed — plus news, Reddit-sentiment, IPO, and 13F-manager intelligence channels and Discord
 > alerting on top.
@@ -64,7 +64,7 @@ changes.
   high-score news, market movers, the Reddit digest, and a weekday-morning watchlist brief
   (price/technicals recap + earnings radar).
 
-### 3. The dashboard (Next.js 14 static export)
+### 3. The dashboard (Next.js 16 static export)
 
 Read-only over Supabase (anon key, RLS-enforced), path-routed single page (`/feed`, `/company/<cik>/<tab>`), client-side sort/filter/charts:
 
@@ -245,7 +245,7 @@ point-in-time data, explainable signals — compounding for a lifetime.
 ```
 GitHub Actions (cron, free)                Supabase (Postgres, free)         Cloudflare Pages (free)
 ┌──────────────────────────────┐          ┌─────────────────────────┐       ┌──────────────────────┐
-│ summa-pipeline   2x hour     │  service │  20+ warehouse tables   │ anon  │  Next.js 14 static   │
+│ summa-pipeline   2x hour     │  service │  20+ warehouse tables   │ anon  │  Next.js 16 static   │
 │ summa-news       hourly      │  role    │  (RLS: anon SELECT;     │ key   │  export dashboard    │
 │ summa-brief      weekday am  ├─────────▶│  watchlist SELECT+INSERT│──────▶│  + Supabase Realtime │
 │ summa-reddit     daily+intra │  writes  │  from the UI only)      │ reads │  live filings feed   │
